@@ -4,36 +4,11 @@
 </picture>
 
 <p align="center">
-  <a href="https://www.npmjs.com/package/@yosuku/sessions">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/npm/v/@yosuku/sessions?label=npm&colorA=21262d&colorB=21262d&style=flat">
-      <img alt="npm version" src="https://img.shields.io/npm/v/@yosuku/sessions?label=npm&colorA=f6f8fa&colorB=f6f8fa&style=flat">
-    </picture>
-  </a>
-  <a href="https://www.npmjs.com/package/@yosuku/sessions">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/npm/dm/@yosuku/sessions?colorA=21262d&colorB=21262d&style=flat">
-      <img alt="Downloads per month" src="https://img.shields.io/npm/dm/@yosuku/sessions?colorA=f6f8fa&colorB=f6f8fa&style=flat">
-    </picture>
-  </a>
-  <a href="https://suiscan.xyz/mainnet/object/0x7f25fcf3e7bcb1fb3fcf535f52bb96f978e8caea5e9a741079c673c755b2c27e">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/Sui-mainnet-f6f8fa?colorA=21262d&colorB=21262d&style=flat">
-      <img alt="Live on Sui mainnet" src="https://img.shields.io/badge/Sui-mainnet-f6f8fa?colorA=f6f8fa&colorB=f6f8fa&style=flat">
-    </picture>
-  </a>
-  <a href="LICENSE">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/licence-MIT-f6f8fa?colorA=21262d&colorB=21262d&style=flat">
-      <img alt="MIT licence" src="https://img.shields.io/badge/licence-MIT-f6f8fa?colorA=f6f8fa&colorB=f6f8fa&style=flat">
-    </picture>
-  </a>
-  <a href="#is-it-audited">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/audit-not%20yet-f6f8fa?colorA=21262d&colorB=21262d&style=flat">
-      <img alt="Not independently audited yet" src="https://img.shields.io/badge/audit-not%20yet-f6f8fa?colorA=f6f8fa&colorB=f6f8fa&style=flat">
-    </picture>
-  </a>
+<a href="https://www.npmjs.com/package/@yosuku/sessions"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/npm/v/@yosuku/sessions?label=npm&colorA=21262d&colorB=21262d&style=flat"><img alt="npm version" src="https://img.shields.io/npm/v/@yosuku/sessions?label=npm&colorA=f6f8fa&colorB=f6f8fa&style=flat"></picture></a>
+<a href="https://www.npmjs.com/package/@yosuku/sessions"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/npm/dm/@yosuku/sessions?colorA=21262d&colorB=21262d&style=flat"><img alt="Downloads per month" src="https://img.shields.io/npm/dm/@yosuku/sessions?colorA=f6f8fa&colorB=f6f8fa&style=flat"></picture></a>
+<a href="https://suiscan.xyz/mainnet/object/0x7f25fcf3e7bcb1fb3fcf535f52bb96f978e8caea5e9a741079c673c755b2c27e"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/Sui-mainnet-f6f8fa?colorA=21262d&colorB=21262d&style=flat"><img alt="Live on Sui mainnet" src="https://img.shields.io/badge/Sui-mainnet-f6f8fa?colorA=f6f8fa&colorB=f6f8fa&style=flat"></picture></a>
+<a href="LICENSE"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/licence-MIT-f6f8fa?colorA=21262d&colorB=21262d&style=flat"><img alt="MIT licence" src="https://img.shields.io/badge/licence-MIT-f6f8fa?colorA=f6f8fa&colorB=f6f8fa&style=flat"></picture></a>
+<a href="#is-it-audited"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/audit-not%20yet-f6f8fa?colorA=21262d&colorB=21262d&style=flat"><img alt="Not independently audited yet" src="https://img.shields.io/badge/audit-not%20yet-f6f8fa?colorA=f6f8fa&colorB=f6f8fa&style=flat"></picture></a>
 </p>
 
 <p align="center">
