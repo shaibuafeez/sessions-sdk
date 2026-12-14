@@ -1,6 +1,6 @@
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/shaibuafeez/sessions-sdk/main/assets/hero-dark.png?v=2">
-  <img alt="Approve once. Act inside the limit. A session card for a subscription: up to $10 a charge, $20 of $25 spent this week, ends 13 Jan 2027, can only call charge(). A $5 charge by the session key goes through. An $8 charge is refused for going over this week's limit." src="https://raw.githubusercontent.com/shaibuafeez/sessions-sdk/main/assets/hero-light.png?v=2">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/shaibuafeez/sessions-sdk/main/assets/hero-dark.png?v=3">
+  <img alt="Approve once. Act inside the limit. A session card for a subscription: up to $10 a charge, $20 of $25 spent this week, ends 13 Jan 2027, can only call charge(). A $5 charge by the session key goes through. An $8 charge is refused for going over this week's limit." src="https://raw.githubusercontent.com/shaibuafeez/sessions-sdk/main/assets/hero-light.png?v=3">
 </picture>
 
 <p align="center">
@@ -51,8 +51,8 @@ Most bots work by holding a private key: they make a wallet for you and keep its
 ## How a session works
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/shaibuafeez/sessions-sdk/main/assets/how-dark.png?v=2">
-  <img alt="Three steps. 1, they approve once: per charge $10, per week $25, for 30 days. 2, your key acts alone with one line of code, and $5 is charged to the payee they chose. 3, Sui holds the line: an $8 charge over the weekly limit is refused, and after the owner revokes, the key can spend nothing more." src="https://raw.githubusercontent.com/shaibuafeez/sessions-sdk/main/assets/how-light.png?v=2">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/shaibuafeez/sessions-sdk/main/assets/how-dark.png?v=3">
+  <img alt="Three steps. 1, they approve once: per charge $10, per week $25, for 30 days. 2, your key acts alone with one line of code, and $5 is charged to the payee they chose. 3, Sui holds the line: an $8 charge over the weekly limit is refused, and after the owner revokes, the key can spend nothing more." src="https://raw.githubusercontent.com/shaibuafeez/sessions-sdk/main/assets/how-light.png?v=3">
 </picture>
 
 1. **They approve once.** One signature in their wallet moves their coins into their address balance, proposes a Sui allowance bound to your app type, and opens the session.
