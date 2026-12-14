@@ -1,13 +1,39 @@
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/shaibuafeez/sessions-sdk/923db303b5f3b990e8c64eae721ea658c96d2f0b/assets/hero-dark.png">
-  <img alt="Approve once. Act inside the limit. A session card for a subscription: up to $10 a charge, $20 of $25 spent this week, ends 13 Jan 2027, can only call charge(). A $5 charge by the session key goes through. An $8 charge is refused for going over this week's limit." src="https://raw.githubusercontent.com/shaibuafeez/sessions-sdk/923db303b5f3b990e8c64eae721ea658c96d2f0b/assets/hero-light.png">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/shaibuafeez/sessions-sdk/697c273ff671035f9a368f941702c6066e224985/assets/hero-dark.png">
+  <img alt="Approve once. Act inside the limit. A session card for a subscription: up to $10 a charge, $20 of $25 spent this week, ends 13 Jan 2027, can only call charge(). A $5 charge by the session key goes through. An $8 charge is refused for going over this week's limit." src="https://raw.githubusercontent.com/shaibuafeez/sessions-sdk/697c273ff671035f9a368f941702c6066e224985/assets/hero-light.png">
 </picture>
 
 <p align="center">
-  <a href="https://www.npmjs.com/package/@yosuku/sessions"><img alt="npm version" src="https://img.shields.io/npm/v/@yosuku/sessions?style=flat-square&color=141210&label=npm"></a>
-  <img alt="Live on Sui mainnet" src="https://img.shields.io/badge/Sui-mainnet-141210?style=flat-square">
-  <img alt="MIT licence" src="https://img.shields.io/badge/licence-MIT-141210?style=flat-square">
-  <img alt="Not independently audited yet" src="https://img.shields.io/badge/audit-not%20yet-E04D26?style=flat-square">
+  <a href="https://www.npmjs.com/package/@yosuku/sessions">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/npm/v/@yosuku/sessions?label=npm&colorA=21262d&colorB=21262d&style=flat">
+      <img alt="npm version" src="https://img.shields.io/npm/v/@yosuku/sessions?label=npm&colorA=f6f8fa&colorB=f6f8fa&style=flat">
+    </picture>
+  </a>
+  <a href="https://www.npmjs.com/package/@yosuku/sessions">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/npm/dm/@yosuku/sessions?colorA=21262d&colorB=21262d&style=flat">
+      <img alt="Downloads per month" src="https://img.shields.io/npm/dm/@yosuku/sessions?colorA=f6f8fa&colorB=f6f8fa&style=flat">
+    </picture>
+  </a>
+  <a href="https://suiscan.xyz/mainnet/object/0x7f25fcf3e7bcb1fb3fcf535f52bb96f978e8caea5e9a741079c673c755b2c27e">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/Sui-mainnet-f6f8fa?colorA=21262d&colorB=21262d&style=flat">
+      <img alt="Live on Sui mainnet" src="https://img.shields.io/badge/Sui-mainnet-f6f8fa?colorA=f6f8fa&colorB=f6f8fa&style=flat">
+    </picture>
+  </a>
+  <a href="LICENSE">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/licence-MIT-f6f8fa?colorA=21262d&colorB=21262d&style=flat">
+      <img alt="MIT licence" src="https://img.shields.io/badge/licence-MIT-f6f8fa?colorA=f6f8fa&colorB=f6f8fa&style=flat">
+    </picture>
+  </a>
+  <a href="#is-it-audited">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/audit-not%20yet-f6f8fa?colorA=21262d&colorB=21262d&style=flat">
+      <img alt="Not independently audited yet" src="https://img.shields.io/badge/audit-not%20yet-f6f8fa?colorA=f6f8fa&colorB=f6f8fa&style=flat">
+    </picture>
+  </a>
 </p>
 
 <p align="center">
@@ -24,6 +50,12 @@
 A person approves a spending limit once, in their own wallet. After that a session key (your bot, a browser tab, a device, an agent) acts for them inside that limit, through **your** Move module and nothing else. Their money stays in their wallet until the moment of each spend, and the key never touches their private key.
 
 You write two small Move functions. This gives you the rest: the on-chain session, the limits, the owner's controls, a TypeScript client, and a [standard](SPEC.md) so every app's sessions look and behave the same.
+
+<p align="center">
+  <img alt="A terminal running the local end-to-end test. Each line passes: the library and an example app are published, the owner approves once, the session key charges 0.5 SUI to the payee, a charge over the per-spend cap is refused, a stranger is refused, the weekly limit holds to the last unit, pause and resume work, one session cannot spend another's allowance, and revoke ends it with the shop holding exactly what was charged." src="https://raw.githubusercontent.com/shaibuafeez/sessions-sdk/697c273ff671035f9a368f941702c6066e224985/assets/session-run.gif" width="100%">
+  <br>
+  <sub>A real run of <code>npm run test:local</code>, sped up. Every line is a transaction on a throwaway local Sui network, and every refusal comes from the chain.</sub>
+</p>
 
 ## Start in one command
 
@@ -51,8 +83,8 @@ Most bots work by holding a private key: they make a wallet for you and keep its
 ## How a session works
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/shaibuafeez/sessions-sdk/923db303b5f3b990e8c64eae721ea658c96d2f0b/assets/how-dark.png">
-  <img alt="Three steps. 1, they approve once: per charge $10, per week $25, for 30 days. 2, your key acts alone with one line of code, and $5 is charged to the payee they chose. 3, Sui holds the line: an $8 charge over the weekly limit is refused, and after the owner revokes, the key can spend nothing more." src="https://raw.githubusercontent.com/shaibuafeez/sessions-sdk/923db303b5f3b990e8c64eae721ea658c96d2f0b/assets/how-light.png">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/shaibuafeez/sessions-sdk/697c273ff671035f9a368f941702c6066e224985/assets/how-dark.png">
+  <img alt="Three steps. 1, they approve once: per charge $10, per week $25, for 30 days. 2, your key acts alone with one line of code, and $5 is charged to the payee they chose. 3, Sui holds the line: an $8 charge over the weekly limit is refused, and after the owner revokes, the key can spend nothing more." src="https://raw.githubusercontent.com/shaibuafeez/sessions-sdk/697c273ff671035f9a368f941702c6066e224985/assets/how-light.png">
 </picture>
 
 1. **They approve once.** One signature in their wallet moves their coins into their address balance, proposes a Sui allowance bound to your app type, and opens the session.
@@ -216,6 +248,48 @@ npm run test:live    # the Predict app against mainnet, by simulation and dry ru
 ```
 
 `test:local` needs a local network running in another terminal: `sui start --with-faucet --force-regenesis` (Sui 1.82 or newer; `SUI_BIN=/path/to/sui` picks one).
+
+## Questions
+
+<details>
+<summary><b>Can the session key take the owner's money?</b></summary>
+<br>
+No. The key can only call your module, and your module can only take money through <code>session::spend</code>, inside the limit. Where the money goes after that is in your code, which the owner can read. Rule A3 of the <a href="SPEC.md#rules-for-an-app">standard</a> says it never goes to an address the key chooses.
+</details>
+
+<details>
+<summary><b>What happens if the key leaks?</b></summary>
+<br>
+Whoever holds it can spend what is left of the current window, through your module's actions only, until the owner pauses or revokes, or the session ends. It cannot raise its own limits or reach anything outside the allowance.
+</details>
+
+<details>
+<summary><b>What if my app shuts down?</b></summary>
+<br>
+Nothing is stuck. The money never left the owner's wallet, and they can revoke with Sui's own <code>allowance::revoke</code> from any wallet, with no help from your app.
+</details>
+
+<details>
+<summary><b>Which coins work, and who pays gas?</b></summary>
+<br>
+Any coin type: a session spends exactly one, set when the owner approves. The session key pays its own gas, so send it a little SUI.
+</details>
+
+<details>
+<summary><b>Does it work on testnet?</b></summary>
+<br>
+The library is not published on testnet yet. Publish your own copy and pass <code>sessions: { package, registry }</code> to <code>defineApp</code>. On a local network, <code>npm run test:local</code> does all of this for you.
+</details>
+
+<details id="is-it-audited">
+<summary><b>Is it audited?</b></summary>
+<br>
+Not yet. The Move library has 16 tests and a full end-to-end run, but no independent audit, and its publisher can upgrade it. Weigh that before you put large amounts behind it.
+</details>
+
+## Contributing
+
+Issues and pull requests are welcome. Before you open one, run `npm test` and the Move tests (`cd move/example && sui move test`).
 
 ## Licence
 
