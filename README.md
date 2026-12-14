@@ -264,7 +264,7 @@ Not yet. The Move library has 16 tests and a full end-to-end run, but no indepen
 
 ## Contributing
 
-Issues and pull requests are welcome. Before you open one, run `npm test` and the Move tests (`cd move/example && sui move test`).
+Issues and pull requests are welcome. Before you open one, run `npm test` and the Move tests (`cd move/example && sui move test`). If you find a way to spend outside a limit, please don't post it in a public issue: [report it privately](https://github.com/shaibuafeez/sessions-sdk/security/advisories/new) instead.
 
 ## Licence
 
