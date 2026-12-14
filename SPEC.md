@@ -2,7 +2,7 @@
 
 A common shape for "approve once, then a key acts for you inside a limit" on Sui, so that any protocol can offer it, any wallet can show it, and any person can read what they agreed to.
 
-It is built on Sui's native allowances (`sui::allowance`). It adds no new trust: the funds never leave the owner's wallet until the moment of a spend, and every limit is enforced on chain.
+It is built on Sui's native allowances (`sui::allowance`). The funds never leave the owner's wallet until the moment of a spend, and every limit is enforced on chain. Some limits hold whatever the app's code does; others hold because the app keeps rule A2. Both kinds are listed below.
 
 ## Words
 
@@ -13,20 +13,24 @@ It is built on Sui's native allowances (`sui::allowance`). It adds no new trust:
 
 ## What a session guarantees
 
-Enforced by Sui's allowance:
+Hard limits, enforced by Sui's allowance whatever the app's code does:
 
 1. At most `per_window` is spent in each window (a week by default).
 2. At most `lifetime_cap` is ever spent.
 3. Nothing is spent after `expires_ms`. A session always has an end date.
-4. Only the session key can spend, and only through the app the allowance is bound to.
+4. Money leaves only through the app the allowance is bound to.
 5. The owner can revoke at any time with `sui::allowance::revoke`, with no help from the app.
 
-Enforced by the library (`yosuku_sessions::session`):
+Enforced by Move: only the module that defines the app type can open or spend that app's sessions, because only it can make the app's `internal::Permit`.
 
-6. No single spend is larger than `max_spend`.
-7. A paused session spends nothing. Only the owner pauses, resumes, or changes `max_spend`.
-8. A session spends only from the allowance it was opened with, and only its own coin.
-9. Only the module that defines the app type can open or spend that app's sessions.
+Enforced by the library (`yosuku_sessions::session`), **as long as the app keeps rule A2** and takes money only from `session::spend`:
+
+6. Only the session key can spend.
+7. No single spend is larger than `max_spend`.
+8. A paused session spends nothing. Only the owner pauses, resumes, or changes `max_spend`.
+9. A session spends only from the allowance it was opened with, and only its own coin.
+
+Sui gives the app's module its own powers over its allowances: with its permit it can call `allowance::app_balance_spend` and `allowance::rotate_spender` directly. Limits 6 to 9 hold because a conforming app never does. See [what a bad or upgraded app can do](#what-a-bad-or-upgraded-app-can-do).
 
 What the standard does **not** guarantee is what the app does with the money once it has it. That is the app's promise, and rule A3 below exists so the owner can check it.
 
@@ -45,7 +49,7 @@ public struct Subscription has drop {}
   It must call `session::open` and then `session::share`.
 - Each action, session-key-signed, one type argument (the coin):
   `your_action<C>(session: &mut Session<App>, allowance: &mut Allowance<Balance<C>>, withdrawal: AllowanceWithdrawal<Balance<C>>, ...yours, clock: &Clock, ctx: &mut TxContext)`
-  It must take the money only from `session::spend`.
+  It must take the money only from `session::spend`, and must never call `sui::allowance::app_balance_spend` or `sui::allowance::rotate_spender` itself.
 
 **A3. The money has a stated destination.** Within the transaction that spends, the money must end in one of: the owner's own address, a destination the owner fixed when they opened the session, or a position the owner alone can withdraw. An action must never let the session key choose a new recipient. Say which of these your app uses in the module's doc comment.
 
@@ -63,13 +67,13 @@ public struct Subscription has drop {}
 
 **C3. List and end.** A wallet lists an owner's sessions with `session::sessions_of(registry, owner)` and offers pause, resume and revoke for each. Revoke must always work, even if the app is gone.
 
-**C4. Never guess the owner.** Anyone can open a session naming any key. A key that finds two owners must ask which one, not pick.
+**C4. Never guess the owner.** Anyone can open a session naming any key, so a lookup by key can turn ambiguous at any time. Store the owner when they approve, and pass it with every action. A key that finds two owners must ask which one, not pick.
 
 **C5. Simulate before signing.** A session key's transaction is simulated with checks on; a refusal is reported with nothing signed.
 
 **C6. Idempotent actions.** A bot gives every action a request id and records it before sending, so a retry cannot act twice.
 
-**C7. Address balance.** Allowances spend the owner's address balance, not coin objects. The approval moves the owner's coins of that type into their own address balance; tell the owner when later deposits need the same.
+**C7. Address balance.** Allowances spend the owner's address balance, not coin objects. The approval moves only what the session can ever spend (its lifetime cap, less what the address balance already holds) into the owner's own address balance, and leaves the rest of their coins alone. Tell the owner when later deposits need the same.
 
 ## Objects and events
 
@@ -86,6 +90,21 @@ Errors from `session`: 1 not the owner, 2 not the session key, 3 paused, 4 over 
 
 Spend up to what is left of the current window, through the app's actions only, until the owner revokes or the session expires. Under rule A3 that money still goes where the owner agreed. It cannot transfer the owner's funds to itself, raise its own limits, or touch anything outside the allowance.
 
+## What a bad or upgraded app can do
+
+The app's module holds its own permit, so Sui lets it spend and re-key its allowances directly. A malicious app, or an honest one upgraded by whoever holds its upgrade key, can:
+
+- skip `session::spend`, and with it the pause, the per-spend cap and the check on which key spends;
+- point an allowance at a different spender with `allowance::rotate_spender`;
+- send the money wherever its code says.
+
+It still cannot pass Sui's hard limits: at most the window's amount in each window, never more than the lifetime cap, nothing after the end date, and nothing after the owner revokes. That is the most an owner can lose to a bad app. It is why rule A6 asks every app to say who can upgrade it, and why an owner should approve only apps whose code and upgrade key they trust.
+
 ## Status
 
-Draft. The library and one example app pass their Move tests and an end-to-end run on a local Sui network. The library is published on Sui mainnet (package `0x7f25fcf3e7bcb1fb3fcf535f52bb96f978e8caea5e9a741079c673c755b2c27e`), upgradeable by its publisher. No app has run a real session on it yet and it has not had an independent audit.
+Draft. The library and one example app pass their Move tests and an end-to-end run on a local Sui network.
+
+Known limits:
+
+- The library's shared objects carry no version yet. If a bug were found in `spend`, apps built against the published version would keep calling it, and the library could not retire it. A future version should add a version check that an upgrade can raise.
+- Whoever holds the library's upgrade key can change its code, and Sui lets any transaction run an app on a newer version of a library it depends on. Every spend hands the library the app's permit, so a hostile upgrade is not ruled out from moving money. Sui's hard limits (1, 2, 3 and 5 above) still bound it. The library is published on Sui mainnet (package `0x7f25fcf3e7bcb1fb3fcf535f52bb96f978e8caea5e9a741079c673c755b2c27e`), upgradeable by its publisher. No app has run a real session on it yet and it has not had an independent audit.

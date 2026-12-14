@@ -175,6 +175,7 @@ export class Session {
     const key = `bet/${await sha(`${owner}:${this.address}:${requestId}`)}`;
     const print = await sha(JSON.stringify([side, cap.toString(), round]));
     const seen = (p: any): BetReceipt => {
+      if (!p) throw new Error('This request is already recorded, but its record could not be read. Check the chain before retrying.');
       if (p.print && p.print !== print) throw new Error('This requestId belongs to a different bet. No new bet was placed.');
       if (p.receipt) return p.receipt;
       throw new Error(`This request is already pending or uncertain${p.digest ? ` (${p.digest})` : ''}. Check it on chain; do not send a new request for the same bet.`);
@@ -212,7 +213,7 @@ export class Session {
         const sim = await this.net.client.simulateTransaction({ transaction: bytes, checksEnabled: true, include: { effects: true } });
         const done = sim.Transaction ?? sim.FailedTransaction;
         if (!done.status.success) throw new Error(`pricing preflight failed: ${JSON.stringify(done.status.error).slice(0, 240)}`);
-        const refused = await sponsorDryRun(this.net, bytes, this.signer);
+        const refused = await sponsorDryRun(this.net, bytes, this.address);
         if (refused) throw new Error(`The gas station would not pay for this bet (${refused.slice(0, 120)}). Nothing was placed.`);
         checkQuote(q, side, cap);       // the checks above must not stretch the quote's ten seconds
         last = '';

@@ -58,13 +58,13 @@ Most bots work by holding a private key: they make a wallet for you and keep its
 ## How a session works
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/shaibuafeez/sessions-sdk/697c273ff671035f9a368f941702c6066e224985/assets/how-dark.png">
-  <img alt="Three steps. 1, they approve once: per charge $10, per week $25, for 30 days. 2, your key acts alone with one line of code, and $5 is charged to the payee they chose. 3, Sui holds the line: an $8 charge over the weekly limit is refused, and after the owner revokes, the key can spend nothing more." src="https://raw.githubusercontent.com/shaibuafeez/sessions-sdk/697c273ff671035f9a368f941702c6066e224985/assets/how-light.png">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/shaibuafeez/sessions-sdk/61b48c7ed22f9b3cf60bd715d30f42f4214d0ea5/assets/how-dark.png">
+  <img alt="Three steps. 1, they approve once: per charge $10, per week $25, for 30 days. 2, your key acts alone with one call, given the owner's address, and $5 is charged to the payee they chose. 3, Sui holds the line: an $8 charge over the weekly limit is refused, and after the owner revokes, the key can spend nothing more." src="https://raw.githubusercontent.com/shaibuafeez/sessions-sdk/61b48c7ed22f9b3cf60bd715d30f42f4214d0ea5/assets/how-light.png">
 </picture>
 
-1. **They approve once.** One signature in their wallet moves their coins into their address balance, proposes a Sui allowance bound to your app type, and opens the session.
+1. **They approve once.** One signature in their wallet moves what the session can spend into their address balance, proposes a Sui allowance bound to your app type, and opens the session.
 2. **Your key acts alone.** `app.act()` finds the live session, builds your module's call, simulates it with every check on, then signs and sends.
-3. **Sui holds the line.** The window, the lifetime cap and the end date are Sui's own allowance. The per-spend cap and the pause are this library. A refused spend fails on chain, and no money moves.
+3. **Sui holds the line.** The window, the lifetime cap and the end date are Sui's own allowance. The per-spend cap and the pause are this library, and hold because your module spends only through it. A refused spend fails on chain, and no money moves.
 
 ### What lives where
 
@@ -74,6 +74,8 @@ Most bots work by holding a private key: they make a wallet for you and keep its
 </picture>
 
 Three things live on chain. **Your module** is the only code that can open or spend your app's sessions. **The Session** remembers the key, the per-spend cap and the pause. **Sui's Allowance** holds the weekly limit, the lifetime cap and the end date. The owner's money stays in their own wallet until step 4.
+
+Sui's limits hold whatever your module does. The Session's hold because your module takes money only from `session::spend` (step 3), as [rule A2](SPEC.md#rules-for-an-app) requires.
 
 ## Your Move module
 
@@ -141,36 +143,44 @@ const approval = await app.openTx({
   extra: (tx) => [tx.pure.address(payee)],   // your open function's own arguments
 });
 
-// From then on the key acts alone. One line.
-await app.act({ signer: key, fn: 'charge', amount: 5_000_000n });
+// From then on the key acts alone. Store `owner` when they approve.
+await app.act({
+  signer: key, owner, fn: 'charge', amount: 5_000_000n,
+  requestId: 'charge-0001',   // reuse it on a retry: it never charges twice
+});
 ```
 
 | Call | What it does |
 | --- | --- |
-| `openTx()` | The owner's one signature: fund the address balance, propose the allowance, call your `open`. |
-| `act()` | A session key's whole turn, from `{ signer, fn, amount }`: find its session, build your action, simulate, sign, send. |
+| `openTx()` | The owner's one signature: move what the session can spend into the address balance, propose the allowance, call your `open`. |
+| `act()` | A session key's whole turn, from `{ signer, owner, fn, amount }`: find its session, build your action, simulate, sign, send. |
 | `call()` | The same action, added to a transaction you are building yourself. |
 | `sessions()` | Every session a wallet has with your app, each `on`, `paused`, `expired` or `revoked`. |
 | `session()` | The live session between one wallet and one key, or `null`. |
-| `ownerOf()` | Who approved a key. Refuses to guess between two wallets. |
+| `ownerOf()` | Who approved a key, read once from the chain. Refuses to guess between two wallets. |
 | `manageTx()` | The owner's controls: `'pause'`, `'resume'`, `'revoke'` or `{ maxSpend }`. |
 
 - **One master secret, many users.** `deriveSessionKey(master, userId)` gives each user their own key, so a bot with a thousand users guards one secret and keeps no key table.
+- **The owner.** `act()` always takes it. Anyone can open a session naming any key, so a lookup by key can turn ambiguous later. Store the owner at approval; `ownerOf()` finds it once.
+- **Retries.** With a `requestId`, `act()` records the action before it signs, and a retry returns the first digest. Pass a durable store in a bot: `defineApp(config, { store: fileStore('./.sessions') })`, with `fileStore` from `@yosuku/sessions/node`.
 - **Gas.** The session key pays its own gas, so send it a little SUI. It holds none of the owner's money.
-- **Address balance.** Allowances spend a wallet's address balance, not its coin objects. `openTx` moves the owner's coins of that type there in the same signature.
+- **Address balance.** Allowances spend a wallet's address balance, not its coin objects. `openTx` moves only what the session can ever spend there (its lifetime cap, less what is already in it), in the same signature. For SUI it takes that from the gas coin and leaves 0.1 SUI for gas.
 
 ## What a session guarantees
 
 | Guarantee | Enforced by |
 | --- | --- |
-| At most a set amount per window (a week by default) | Sui's allowance |
-| At most a lifetime cap, and nothing after the end date | Sui's allowance |
-| Only the session key can spend, and only through your app type | Sui's allowance |
-| The owner can revoke at any time, with no help from your app | Sui's allowance |
-| No single spend over `max_spend` | This library |
-| A paused session spends nothing. Only the owner pauses, resumes or changes the cap | This library |
-| A session spends only from its own allowance, in its own coin | This library |
-| Only your module can open or spend your app's sessions | This library, through Move's `internal::permit` |
+| At most a set amount per window (a week by default) | Sui's allowance, whatever your module does |
+| At most a lifetime cap, and nothing after the end date | Sui's allowance, whatever your module does |
+| Money leaves only through your app type | Sui's allowance, whatever your module does |
+| The owner can revoke at any time, with no help from your app | Sui's allowance, whatever your module does |
+| Only your module can open or spend your app's sessions | Move's `internal::permit` |
+| Only the session key can spend | This library, if your module keeps rule A2 |
+| No single spend over `max_spend` | This library, if your module keeps rule A2 |
+| A paused session spends nothing. Only the owner pauses, resumes or changes the cap | This library, if your module keeps rule A2 |
+| A session spends only from its own allowance, in its own coin | This library, if your module keeps rule A2 |
+
+Sui hands your module its own powers over its allowances: with its permit it could spend them directly, or give them a new spender. Rule A2 says it takes money only from `session::spend`. A module that breaks that rule, or an upgrade that does, can ignore the pause, the per-spend cap and which key spends, but never Sui's window, lifetime cap, end date or revoke. The details: [what a bad or upgraded app can do](SPEC.md#what-a-bad-or-upgraded-app-can-do).
 
 What no standard can promise is what your module does with the money once it has it. That is your promise to the owner, in code they can read: [rule A3](SPEC.md#rules-for-an-app) says the session key may never choose a new recipient.
 
@@ -190,7 +200,7 @@ Any other agent: tell it to read `https://github.com/shaibuafeez/sessions-sdk/bl
 ## What is proven, and what is not
 
 - **Move:** 16 tests (`move/example`): each limit, the wrong key, the wrong allowance, the wrong coin, pause, and that the money ends with the payee and none with the session key.
-- **End to end on a local Sui network** (`npm run test:local`): publish, approve, charge, every limit refused by the chain, pause, resume, lower the cap, revoke, with exact balances.
+- **End to end on a local Sui network** (`npm run test:local`): publish, approve (moving exactly what the session can spend), charge, a retried request that charges once, every limit refused by the chain, pause, resume, lower the cap, revoke, with exact balances.
 - **The starter:** an app made by `init` passes its own Move tests unchanged.
 - **On Sui mainnet:** the library is published at `0x7f25fcf3e7bcb1fb3fcf535f52bb96f978e8caea5e9a741079c673c755b2c27e` (registry `0x0d80a707c5b0cc12f68d879c0248192f8071347b4ff75fadc05c9c5242a0e2bd`). The client knows these ids.
 - **Not yet:** no app has run a real session on the mainnet library, it is not on testnet, and it has not had an independent audit. Its publisher (Yosuku) can upgrade it.
@@ -238,7 +248,7 @@ npm run test:live    # the Predict app against mainnet, by simulation and dry ru
 <details>
 <summary><b>Can the session key take the owner's money?</b></summary>
 <br>
-No. The key can only call your module, and your module can only take money through <code>session::spend</code>, inside the limit. Where the money goes after that is in your code, which the owner can read. Rule A3 of the <a href="SPEC.md#rules-for-an-app">standard</a> says it never goes to an address the key chooses.
+No. The key can only call your module, and a module that keeps the <a href="SPEC.md#rules-for-an-app">standard</a> takes money only through <code>session::spend</code>, inside the limit. Where the money goes after that is in your code, which the owner can read: rule A3 says never to an address the key chooses. If the module itself is bad, or is upgraded into one, Sui's window, lifetime cap, end date and revoke still hold.
 </details>
 
 <details>
@@ -256,7 +266,7 @@ Nothing is stuck. The money never left the owner's wallet, and they can revoke w
 <details>
 <summary><b>Which coins work, and who pays gas?</b></summary>
 <br>
-Any coin type: a session spends exactly one, set when the owner approves. The session key pays its own gas, so send it a little SUI.
+Any coin type: a session spends exactly one, set when the owner approves. The session key pays its own gas, so send it a little SUI. For a SUI session, the approval takes what the session can spend from the owner's gas coin and leaves 0.1 SUI for gas.
 </details>
 
 <details>

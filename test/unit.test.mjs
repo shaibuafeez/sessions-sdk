@@ -135,3 +135,84 @@ test('your own app: config is checked and owner controls build offline', async (
   const m = crypto.getRandomValues(new Uint8Array(32));
   assert.equal((await deriveSessionKey(m, 'u1')).toSuiAddress(), (await deriveSessionKey(m, 'u1')).toSuiAddress());
 });
+
+test('act needs the owner and a well-formed request id; a recorded request id never acts twice', async () => {
+  const { defineApp, newSessionKey } = await import('../dist/index.js');
+  const { normalizeSuiAddress } = await import('@mysten/sui/utils');
+  const P = '0x' + '1'.repeat(64), R = '0x' + '2'.repeat(64);
+  const store = memoryStore();
+  const app = defineApp({ package: P, module: 'subscription', coinType: '0x2::sui::SUI', sessions: { package: P, registry: R } }, { grpcUrl: 'http://127.0.0.1:9', graphqlUrl: 'http://127.0.0.1:9/none', store });
+  const { key } = newSessionKey();
+  await assert.rejects(app.act({ signer: key, fn: 'charge', amount: 1n }), /Pass owner/);
+  await assert.rejects(app.act({ signer: key, owner: 'nope', fn: 'charge', amount: 1n }), /Pass owner/);
+  await assert.rejects(app.act({ signer: key, owner: B, fn: 'charge', amount: 1n, requestId: 'short' }), /requestId/);
+  const sha = async (s) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)))].map((x) => x.toString(16).padStart(2, '0')).join('');
+  const type = `${normalizeSuiAddress(P)}::subscription::Subscription`;
+  const id = 'charge-0001';
+  const k = `act/${await sha(`${type}:${normalizeSuiAddress(B)}:${key.toSuiAddress()}:${id}`)}`;
+  const print = await sha(JSON.stringify(['charge', '5']));
+  await store.put(k, { state: 'confirmed', digest: 'D1', print });
+  // Same request: the recorded digest comes back and nothing is sent (the endpoints here do not exist).
+  assert.equal(await app.act({ signer: key, owner: B, fn: 'charge', amount: 5n, requestId: id }), 'D1');
+  await assert.rejects(app.act({ signer: key, owner: B, fn: 'charge', amount: 6n, requestId: id }), /different action/);
+  await store.put(k, { state: 'pending', digest: 'D2', print });
+  await assert.rejects(app.act({ signer: key, owner: B, fn: 'charge', amount: 5n, requestId: id }), /pending or uncertain \(D2\)/);
+});
+
+test('openTx checks its numbers and moves only what the session can spend', async () => {
+  const { defineApp } = await import('../dist/index.js');
+  const P = '0x' + '1'.repeat(64), R = '0x' + '2'.repeat(64);
+  const USDC = '0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC';
+  const wallet = (addressBalance, coinBalance, coins = []) => ({
+    getBalance: async () => ({ balance: { addressBalance: String(addressBalance), coinBalance: String(coinBalance), balance: String(addressBalance + coinBalance) } }),
+    listCoins: async () => ({ objects: coins.map(([objectId, balance]) => ({ objectId, balance: String(balance) })), hasNextPage: false, cursor: null }),
+  });
+  const kinds = (tx) => tx.getData().commands.map((c) => c.$kind === 'MoveCall' ? `${c.MoveCall.module}::${c.MoveCall.function}` : c.$kind);
+  const make = (coinType, client) => defineApp({ package: P, module: 'subscription', coinType, sessions: { package: P, registry: R } }, { client });
+  const base = { owner: B, agent: C, maxSpend: 1000n, perWindow: 2000n, days: 7 };   // one window, so the lifetime cap is 2000
+
+  const app = make(USDC, wallet(0, 0));
+  await assert.rejects(app.openTx({ ...base, days: 4000, coinIds: [] }), /at most 3650/);
+  await assert.rejects(app.openTx({ ...base, windowMs: 0, coinIds: [] }), /windowMs/);
+  await assert.rejects(app.openTx({ ...base, lifetimeCap: 10n, coinIds: [] }), /lifetimeCap/);
+
+  // 1000 already in the address balance, so 1000 more, split from the largest coin; the small coin is untouched.
+  const usdc = await make(USDC, wallet(1000, 5300, [[A, 300], [B, 5000]])).openTx(base);
+  const d = usdc.getData();
+  assert.deepEqual(kinds(usdc).slice(0, 2), ['SplitCoins', 'coin::send_funds']);
+  const objects = d.inputs.map((i) => i.UnresolvedObject?.objectId).filter(Boolean);
+  assert.ok(objects.includes(B) && !objects.includes(A));
+  // Enough already there: nothing moves.
+  assert.deepEqual(kinds(await make(USDC, wallet(5000, 9000, [[A, 9000]])).openTx(base)).slice(0, 1), ['allowance::periodic_rate_limit']);
+  // SUI: taken from the gas coin.
+  const sui = await make('0x2::sui::SUI', wallet(0, 10_000_000_000)).openTx(base);
+  assert.deepEqual(kinds(sui).slice(0, 2), ['SplitCoins', 'coin::send_funds']);
+  assert.equal(sui.getData().commands[0].SplitCoins.coin.$kind, 'GasCoin');
+  // SUI that would leave nothing for gas: nothing moves, and the session opens unfunded.
+  assert.deepEqual(kinds(await make('0x2::sui::SUI', wallet(0, 50_000_000)).openTx(base)).slice(0, 1), ['allowance::periodic_rate_limit']);
+});
+
+test('the gas station dry run carries no signature', async () => {
+  const { createServer } = await import('node:http');
+  const { sponsorDryRun, endpoints } = await import('../dist/predict.js');
+  let got = null;
+  const server = createServer((req, res) => { let b = ''; req.on('data', (c) => { b += c; }); req.on('end', () => { got = JSON.parse(b); res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ dryRun: true })); }); });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  try {
+    const signer = { toSuiAddress: () => A, signTransaction: async () => { throw new Error('signed'); } };
+    assert.equal(await sponsorDryRun(endpoints({ gasUrl: `http://127.0.0.1:${server.address().port}` }), new Uint8Array([1, 2, 3]), signer), null);
+    assert.equal(got.sender, A);
+    assert.ok(Buffer.from(got.txSignature, 'base64').every((x) => x === 0));
+  } finally { server.close(); }
+});
+
+test('a damaged file record says so instead of failing later', async () => {
+  const { writeFileSync, readdirSync } = await import('node:fs');
+  const dir = mkdtempSync(join(tmpdir(), 'ys-'));
+  const s = fileStore(dir);
+  await s.put('k', { a: 1 });
+  const [file] = readdirSync(dir).filter((f) => f.endsWith('.json'));
+  writeFileSync(join(dir, file), '{"a":');
+  await assert.rejects(s.get('k'), /damaged/);
+  assert.equal(readdirSync(dir).filter((f) => f.endsWith('.tmp')).length, 0);
+});

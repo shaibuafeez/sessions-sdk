@@ -81,7 +81,7 @@ public fun destination(s: &Session<MyApp>): address { *df::borrow(session::uid(s
 The rules, from `SPEC.md`:
 
 - **A1.** One app type, `has drop`, named after the app. The client assumes the module name in PascalCase (`my_app` becomes `MyApp`); otherwise pass `appType` to `defineApp`.
-- **A2.** The two shapes above. Your own arguments go between `max_spend` and `clock` in `open`, and between `withdrawal` and `clock` in each action.
+- **A2.** The two shapes above. Your own arguments go between `max_spend` and `clock` in `open`, and between `withdrawal` and `clock` in each action. Take money only from `session::spend`. Never call `sui::allowance::app_balance_spend` or `rotate_spender` yourself: the pause, the per-spend cap and the check on which key spends hold only when the money comes through `session::spend`.
 - **A3.** The money has a stated destination. Say which kind in the module's doc comment.
 - **A4.** Anything an action produces (bought coins, change, winnings, refunds) goes to the owner, or is held where only the owner can take it.
 - **A5.** Never expose a function that returns your app's permit, or a session's `&mut UID`, to another module.
@@ -117,7 +117,7 @@ const app = defineApp(
 );
 ```
 
-`registry` is the object of type `<pkg>::session::Registry` created by the publish. On a local network, pass `owner` to `app.act()` yourself: `ownerOf` reads mainnet's event index.
+`registry` is the object of type `<pkg>::session::Registry` created by the publish. `app.act()` always takes `owner`. (`ownerOf` reads Sui's GraphQL object index, which a plain local network does not run.)
 
 ## 5. Publish (the user's step)
 
@@ -127,9 +127,11 @@ Publishing to mainnet spends SUI from the user's own CLI wallet. **Ask before yo
 
 ```ts
 import { defineApp, newSessionKey, sessionKeyFromSecret, deriveSessionKey } from '@yosuku/sessions';
+import { fileStore } from '@yosuku/sessions/node';
 
 const USDC = '0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC';   // 6 decimals
-const app = defineApp({ package: '0x…', module: 'my_app', coinType: USDC });
+// The store records request ids, so a retried action never runs twice. Use your database in production.
+const app = defineApp({ package: '0x…', module: 'my_app', coinType: USDC }, { store: fileStore('./.sessions') });
 
 // The session key. Store `secret` in an environment variable or secret store, never in code, logs or chat.
 const { key, secret } = newSessionKey();        // later: sessionKeyFromSecret(secret)
@@ -143,8 +145,9 @@ const approval = await app.openTx({
   extra: (tx) => [tx.pure.address(destination)],             // your open's own arguments, in order
 });
 
-// From then on, the key's whole turn in one line. It simulates first; a refusal signs nothing.
-const digest = await app.act({ signer: key, fn: 'act', amount: 5_000_000n });
+// Store `owner` with the key when they approve. From then on, the key's whole turn in one call.
+// It simulates first; a refusal signs nothing. Reuse the requestId on a retry: it never acts twice.
+const digest = await app.act({ signer: key, owner, fn: 'act', amount: 5_000_000n, requestId: 'order-0001' });
 
 // Reading and the owner's controls (owner-signed, in their wallet):
 const all = await app.sessions(owner);                       // each 'on' | 'paused' | 'expired' | 'revoked'
@@ -156,16 +159,16 @@ Things that trip people up:
 
 - **Amounts are in the coin's smallest unit.** USDC has 6 decimals: $5 is `5_000_000n`. SUI has 9.
 - **Gas.** The session key pays its own gas. Send its address a little SUI (0.1 SUI lasts a long time). It never holds the owner's money.
-- **Address balance.** Allowances spend the owner's address balance. `openTx` moves their coins of that type there in the same signature. Money they deposit later as coin objects needs the same move before a session can spend it.
+- **Address balance.** Allowances spend the owner's address balance. `openTx` moves only what the session can ever spend there (its lifetime cap, less what is already in it), in the same signature; for SUI it takes that from the gas coin and leaves 0.1 SUI for gas. Money they deposit later as coin objects needs the same move before a session can spend it.
 - **Your own actions in a bigger transaction:** `app.call(tx, session, fn, amount, extra)` adds the action to a transaction you build yourself; then `app.execute(tx, key)`.
-- **Two owners, one key.** Anyone can name any key in an approval (it only ever spends the namer's money). `ownerOf` refuses to guess between two; pass `owner` yourself.
+- **The owner is yours to keep.** `act` always takes `owner`. Anyone can name any key in an approval (it only ever spends the namer's money), so a lookup by key can turn ambiguous at any time. Save the owner when they approve; `ownerOf(agent)` finds it once and refuses to guess between two.
 
 ## 7. What the owner must see (client and wallet rules)
 
 - **C1.** Before they sign: the amount per action, per week (or window), the end date, and your package id, in their units ("$10 a charge", not `10000000`).
 - **C2.** Name sessions for people (`label`). The wallet shows the label.
 - **C3.** List their sessions with `app.sessions(owner)` and offer pause, resume and revoke for each. Revoke must keep working even if your app is gone: it is Sui's own `allowance::revoke`.
-- **C6.** Give every action a request id and record it before sending, so a retry cannot act twice.
+- **C6.** Give every action a request id and record it before sending, so a retry cannot act twice. `app.act({ ..., requestId })` does this with the `store` you pass to `defineApp`.
 
 ## Errors
 
@@ -184,6 +187,9 @@ Things that trip people up:
 | `sui::allowance::EExceedsRateLimit` | Over the window's limit |
 | `UNEXPECTED_VERIFIER_ERROR` in `sui::funds_accumulator` | The Sui CLI is older than 1.82 |
 | "Refused by the chain's own simulation; nothing was signed" | `act` or `execute` simulated, the chain said no, and nothing was sent |
+| "Pass owner: the wallet that approved this key" | `act` was called without the owner's address |
+| "This requestId belongs to a different action" | The id was used before for another function or amount. Nothing was sent |
+| "This request is already pending or uncertain" | An earlier try with this id may have run. Check its digest on chain before doing anything else |
 
 ## Hard rules for you
 
@@ -191,5 +197,5 @@ Things that trip people up:
 - Never write an action that takes its recipient from the session key's arguments.
 - Never print, commit or paste a session key's secret.
 - Do not publish to mainnet or move real money without the user's explicit go-ahead. Test locally first.
-- Tell the user plainly: the library is not independently audited, and its publisher can upgrade it. No app has run a real session on the mainnet library yet.
+- Tell the user plainly: the library is not independently audited, and its publisher can upgrade it. No app has run a real session on the mainnet library yet. Sui's window, lifetime cap, end date and revoke hold whatever a module does; the pause, the per-spend cap and which key spends hold only while the module keeps rule A2.
 - If the user wants Bitcoin Higher or Lower bets on DeepBook Predict, that already exists: `@yosuku/sessions/predict` (see the README). Do not rebuild it.

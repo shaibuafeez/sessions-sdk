@@ -1,0 +1,38 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  client:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [20, 22]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm test
+
+  move:
+    runs-on: ubuntu-latest
+    env:
+      SUI_VERSION: mainnet-v1.82.3
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Sui
+        run: |
+          curl -fsSL "https://github.com/MystenLabs/sui/releases/download/${SUI_VERSION}/sui-${SUI_VERSION}-ubuntu-x86_64.tgz" -o sui.tgz
+          mkdir -p "$HOME/sui" && tar -xzf sui.tgz -C "$HOME/sui"
+          bin="$(find "$HOME/sui" -type f -name sui | head -n 1)"
+          test -n "$bin" && chmod +x "$bin"
+          echo "$(dirname "$bin")" >> "$GITHUB_PATH"
+      - run: sui --version
+      - name: Move tests
+        run: sui move test
+        working-directory: move/example

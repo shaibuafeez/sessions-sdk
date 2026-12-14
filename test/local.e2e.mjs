@@ -47,19 +47,15 @@ const app = defineApp({ package: pkg, module: 'subscription', coinType: SUI, net
 const send = (tx, signer) => app.execute(tx, signer);
 const fails = async (p, why) => { await assert.rejects(p, why); };
 
-// 2. The owner puts 5 SUI in their address balance (allowances spend that, not coin objects) and approves:
-//    at most 1 SUI a charge, 2 SUI a week, for one day, payable to the shop only.
-{
-  const tx = new Transaction();
-  const [c] = tx.splitCoins(tx.gas, [tx.pure.u64(5n * ONE)]);
-  tx.moveCall({ target: '0x2::coin::send_funds', typeArguments: [SUI], arguments: [c, tx.pure.address(owner.toSuiAddress())] });
-  await send(tx, owner);
-}
-await send(await app.openTx({ owner: owner.toSuiAddress(), agent: biller.toSuiAddress(), maxSpend: ONE, perWindow: 2n * ONE, days: 1, label: 'Shop plan', coinIds: [], extra: (tx) => [tx.pure.address(shop)] }), owner);
+// 2. The owner approves once: at most 1 SUI a charge, 2 SUI a week, for one day, payable to the shop only. The same
+//    signature moves exactly what the session can ever spend (2 SUI) into their address balance, and no more.
+const ownerFunds = async () => BigInt((await client.getBalance({ owner: owner.toSuiAddress(), coinType: SUI })).balance.addressBalance);
+await send(await app.openTx({ owner: owner.toSuiAddress(), agent: biller.toSuiAddress(), maxSpend: ONE, perWindow: 2n * ONE, days: 1, label: 'Shop plan', extra: (tx) => [tx.pure.address(shop)] }), owner);
 let s = await app.session(owner.toSuiAddress(), biller.toSuiAddress());
 assert.ok(s && s.state === 'on' && s.maxSpend === ONE && s.allowance);
 assert.equal((await app.sessions(owner.toSuiAddress())).length, 1);
-step('the owner approved once; the session reads back from the chain');
+assert.equal(await ownerFunds(), 2n * ONE);
+step('the owner approved once; exactly the 2 SUI the session can spend moved into their address balance');
 
 const charge = (session, amount, { raw = false } = {}) => {
   const tx = new Transaction();
@@ -71,15 +67,21 @@ const charge = (session, amount, { raw = false } = {}) => {
   return tx;
 };
 
-const ownerFunds = async () => BigInt((await client.getBalance({ owner: owner.toSuiAddress(), coinType: SUI })).balance.addressBalance);
-const fundsAtStart = await ownerFunds();   // after the owner's own gas for approving
+const fundsAtStart = await ownerFunds();
 
 // 3. The session key charges. The money goes to the shop; the key never holds it.
-await app.act({ signer: biller, owner: owner.toSuiAddress(), fn: 'charge', amount: ONE / 2n });
+await assert.rejects(app.act({ signer: biller, fn: 'charge', amount: ONE / 2n }), /Pass owner/);
+const order = { signer: biller, owner: owner.toSuiAddress(), fn: 'charge', amount: ONE / 2n, requestId: 'shop-charge-0001' };
+const first = await app.act(order);
 assert.equal(await balance(shop), ONE / 2n);
 // Conservation: what left the owner's address balance is exactly what the payee received. None went to the key.
 assert.equal(await ownerFunds(), fundsAtStart - ONE / 2n);
 step('the session key charged 0.5 SUI; it landed with the payee');
+// A retry with the same request id returns the first charge and charges nothing.
+assert.equal(await app.act(order), first);
+await assert.rejects(app.act({ ...order, amount: ONE / 4n }), /different action/);
+assert.equal(await balance(shop), ONE / 2n);
+step('a retried request id charges once');
 
 // 4. Every limit holds, on the chain, not just in this client.
 assert.throws(() => app.spendArgs(new Transaction(), s, 2n * ONE), /at most/);
@@ -98,7 +100,7 @@ step('the weekly limit holds to the last unit (2 SUI paid, then nothing)');
 
 // 5. The owner's controls.
 await fails(send((() => { const tx = app.manageTx(s, 'pause'); tx.setSender(biller.toSuiAddress()); return tx; })(), biller), /abort code: 1.*session::pause/s);
-const again = await app.openTx({ owner: owner.toSuiAddress(), agent: biller.toSuiAddress(), maxSpend: ONE, perWindow: 2n * ONE, days: 1, label: 'Second plan', coinIds: [], extra: (tx) => [tx.pure.address(shop)] });
+const again = await app.openTx({ owner: owner.toSuiAddress(), agent: biller.toSuiAddress(), maxSpend: ONE, perWindow: 2n * ONE, days: 1, label: 'Second plan', extra: (tx) => [tx.pure.address(shop)] });
 await send(again, owner);
 const two = (await app.sessions(owner.toSuiAddress(), biller.toSuiAddress()));
 assert.equal(two.length, 2);

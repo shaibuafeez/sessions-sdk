@@ -27,10 +27,19 @@ export async function pinGas(e: Endpoints, tx: Transaction, sponsor: string, bud
 
 const body = async (bytes: Uint8Array, signer: Signer) => JSON.stringify({ sender: signer.toSuiAddress(), txBytes: toBase64(bytes), txSignature: (await signer.signTransaction(bytes)).signature });
 
-/** Would the station pay for these exact bytes? Executes nothing. Returns null for yes, or the reason. */
-export async function sponsorDryRun(e: Endpoints, bytes: Uint8Array, signer: Signer): Promise<string | null> {
+/** The station's dry run checks its policy and never reads the signature, but the request needs the field. A
+ *  placeholder fills it, so nothing that could execute these bytes leaves this machine before the real send. If a
+ *  station ever demands a real signature here, the dry run fails and nothing is sent. */
+const NO_SIGNATURE = toBase64(new Uint8Array(97));
+
+/** Would the station pay for these exact bytes? Signs nothing and executes nothing. Returns null for yes, or the
+ *  reason. `sender` is the address that will sign for real (a Signer is accepted for its address only). */
+export async function sponsorDryRun(e: Endpoints, bytes: Uint8Array, sender: Signer | string): Promise<string | null> {
   try {
-    const r = await fetch(`${e.gasUrl}/sponsor?dryRun=true`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: await body(bytes, signer), signal: AbortSignal.timeout(12_000) });
+    const from = typeof sender === 'string' ? sender : sender.toSuiAddress();
+    if (!isValidSuiAddress(from)) return 'not a Sui address';
+    const payload = JSON.stringify({ sender: normalizeSuiAddress(from), txBytes: toBase64(bytes), txSignature: NO_SIGNATURE });
+    const r = await fetch(`${e.gasUrl}/sponsor?dryRun=true`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: payload, signal: AbortSignal.timeout(12_000) });
     const j = (await r.json().catch(() => ({}))) as { dryRun?: boolean; error?: string };
     return r.ok && j.dryRun ? null : (j.error ?? `status ${r.status}`);
   } catch (err) { return err instanceof Error ? err.message : String(err); }

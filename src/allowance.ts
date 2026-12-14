@@ -41,13 +41,16 @@ export function proposeForApp(tx: Transaction, o: ProposeOptions): TransactionAr
   });
 }
 
-/** Allowances spend the funder's ADDRESS balance, not coin objects. This moves the given coins into it. The money
- *  stays at the same address; only its form changes. */
-export function coinsToAddressBalance(tx: Transaction, owner: string, coinType: string, coinIds: string[]) {
+/** Allowances spend the funder's ADDRESS balance, not coin objects. This moves the given coins into it, or only
+ *  `amount` of them (the rest stays a coin). The money stays at the same address; only its form changes. Never pass
+ *  SUI coins that pay the transaction's gas. */
+export function coinsToAddressBalance(tx: Transaction, owner: string, coinType: string, coinIds: string[], amount?: bigint) {
   if (!coinIds.length) return;
+  if (amount !== undefined && amount <= 0n) return;
   const [first, ...rest] = coinIds.map((id) => tx.object(id));
   if (rest.length) tx.mergeCoins(first, rest);
-  tx.moveCall({ target: '0x2::coin::send_funds', typeArguments: [coinType], arguments: [first, tx.pure.address(owner)] });
+  const moving = amount === undefined ? first : tx.splitCoins(first, [amount])[0];
+  tx.moveCall({ target: '0x2::coin::send_funds', typeArguments: [coinType], arguments: [moving, tx.pure.address(owner)] });
 }
 
 /** The spender's draw, to pass to your module's spend function alongside the allowance object. */
