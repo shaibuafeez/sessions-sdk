@@ -1,0 +1,12 @@
+[package]
+name = "yosuku_sessions"
+edition = "2024"
+version = "0.1.0"
+implicit-dependencies = false
+
+[dependencies]
+sui = { git = "https://github.com/MystenLabs/sui.git", subdir = "crates/sui-framework/packages/sui-framework", rev = "719fb2960ccfbf9f4d33041f8ea5146d30671696" }
+std = { git = "https://github.com/MystenLabs/sui.git", subdir = "crates/sui-framework/packages/move-stdlib", rev = "719fb2960ccfbf9f4d33041f8ea5146d30671696" }
+
+[addresses]
+yosuku_sessions = "0x0"

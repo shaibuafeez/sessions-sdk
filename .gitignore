@@ -1,0 +1,8 @@
+node_modules
+dist
+.env*
+*.key
+.sessions
+.localnet
+move/*/build
+.scaffold-test*

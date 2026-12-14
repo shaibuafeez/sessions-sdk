@@ -1,0 +1,77 @@
+{
+  "name": "@yosuku/sessions",
+  "version": "0.1.2",
+  "description": "Sessions for any Sui protocol, on native allowances: a person approves a spending limit once in their own wallet, and a session key acts inside it through your Move module. It never holds their key.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/shaibuafeez/sessions-sdk.git"
+  },
+  "homepage": "https://github.com/shaibuafeez/sessions-sdk#readme",
+  "bugs": {
+    "url": "https://github.com/shaibuafeez/sessions-sdk/issues"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./predict": {
+      "types": "./dist/predict.d.ts",
+      "import": "./dist/predict.js"
+    },
+    "./node": {
+      "types": "./dist/node.d.ts",
+      "import": "./dist/node.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "SPEC.md",
+    "examples",
+    "move/sessions/sources",
+    "move/sessions/Move.toml",
+    "move/example/sources",
+    "move/example/tests",
+    "move/example/Move.toml",
+    "move/sessions/Published.toml"
+  ],
+  "scripts": {
+    "build": "tsc && chmod +x dist/cli.js",
+    "test": "npm run build && node --test test/unit.test.mjs",
+    "test:live": "npm run build && LIVE=1 node --test test/live.test.mjs",
+    "test:local": "npm run build && node test/local.e2e.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "sui",
+    "allowance",
+    "session",
+    "session-key",
+    "telegram-bot",
+    "agent",
+    "deepbook",
+    "predict",
+    "yosuku"
+  ],
+  "peerDependencies": {
+    "@mysten/sui": "^2.37.0"
+  },
+  "devDependencies": {
+    "@mysten/sui": "^2.37.0",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.6.0"
+  },
+  "bin": {
+    "yosuku-sessions": "dist/cli.js"
+  }
+}

@@ -1,0 +1,91 @@
+# The session standard (draft 0.1)
+
+A common shape for "approve once, then a key acts for you inside a limit" on Sui, so that any protocol can offer it, any wallet can show it, and any person can read what they agreed to.
+
+It is built on Sui's native allowances (`sui::allowance`). It adds no new trust: the funds never leave the owner's wallet until the moment of a spend, and every limit is enforced on chain.
+
+## Words
+
+- **Owner**: the person. Their wallet funds the session and can end it.
+- **Session key**: a separate key held by a bot, a browser tab, a device or an agent. It is never the owner's key and never holds the owner's money.
+- **App**: a protocol's Move module. A session belongs to exactly one app and can spend only through it.
+- **Session**: the shared object that records one approval: owner, key, coin, per-spend cap, expiry, paused or not.
+
+## What a session guarantees
+
+Enforced by Sui's allowance:
+
+1. At most `per_window` is spent in each window (a week by default).
+2. At most `lifetime_cap` is ever spent.
+3. Nothing is spent after `expires_ms`. A session always has an end date.
+4. Only the session key can spend, and only through the app the allowance is bound to.
+5. The owner can revoke at any time with `sui::allowance::revoke`, with no help from the app.
+
+Enforced by the library (`yosuku_sessions::session`):
+
+6. No single spend is larger than `max_spend`.
+7. A paused session spends nothing. Only the owner pauses, resumes, or changes `max_spend`.
+8. A session spends only from the allowance it was opened with, and only its own coin.
+9. Only the module that defines the app type can open or spend that app's sessions.
+
+What the standard does **not** guarantee is what the app does with the money once it has it. That is the app's promise, and rule A3 below exists so the owner can check it.
+
+## Rules for an app
+
+**A1. One app type.** The module defines one struct with `drop` and nothing else, named after the app:
+
+```move
+public struct Subscription has drop {}
+```
+
+**A2. Standard function shapes.** So that clients, wallets and tools can call any app the same way.
+
+- Open, owner-signed, one type argument (the coin):
+  `open<C>(registry: &mut Registry, proposal: AllowanceProposal<Balance<C>>, max_spend: u64, ...yours, clock: &Clock, ctx: &mut TxContext)`
+  It must call `session::open` and then `session::share`.
+- Each action, session-key-signed, one type argument (the coin):
+  `your_action<C>(session: &mut Session<App>, allowance: &mut Allowance<Balance<C>>, withdrawal: AllowanceWithdrawal<Balance<C>>, ...yours, clock: &Clock, ctx: &mut TxContext)`
+  It must take the money only from `session::spend`.
+
+**A3. The money has a stated destination.** Within the transaction that spends, the money must end in one of: the owner's own address, a destination the owner fixed when they opened the session, or a position the owner alone can withdraw. An action must never let the session key choose a new recipient. Say which of these your app uses in the module's doc comment.
+
+**A4. Returns go to the owner.** Anything an action produces (bought coins, change, winnings, refunds) is sent to the owner, or held where only the owner can take it. Functions that return such funds may be callable by anyone, because their destination is fixed.
+
+**A5. No hidden authority.** The module must not expose a function that returns the app's permit, or a session's `UID`, to another module.
+
+**A6. Upgrades are disclosed.** If the package is upgradeable, the app's page says so and says who holds the upgrade key.
+
+## Rules for a client or wallet
+
+**C1. Show the limits before the signature**, in the owner's units: per action, per week (or window), and the end date. Show the app's package id.
+
+**C2. Name sessions for people.** The allowance name is `<label> | <unique id>`; show the label.
+
+**C3. List and end.** A wallet lists an owner's sessions with `session::sessions_of(registry, owner)` and offers pause, resume and revoke for each. Revoke must always work, even if the app is gone.
+
+**C4. Never guess the owner.** Anyone can open a session naming any key. A key that finds two owners must ask which one, not pick.
+
+**C5. Simulate before signing.** A session key's transaction is simulated with checks on; a refusal is reported with nothing signed.
+
+**C6. Idempotent actions.** A bot gives every action a request id and records it before sending, so a retry cannot act twice.
+
+**C7. Address balance.** Allowances spend the owner's address balance, not coin objects. The approval moves the owner's coins of that type into their own address balance; tell the owner when later deposits need the same.
+
+## Objects and events
+
+```
+Session<App> { owner, agent, coin, max_spend, expires_ms, paused, allowance_name, spends, total_spent }
+Opened  { session, owner, agent, app, coin, max_spend, expires_ms }
+Spent   { session, owner, agent, app, amount }
+Changed { session, paused, max_spend }
+```
+
+Errors from `session`: 1 not the owner, 2 not the session key, 3 paused, 4 over the per-spend cap, 5 wrong allowance, 6 no end date, 7 no rate limit, 8 bad session key, 9 zero amount, 10 name already used, 11 wrong coin.
+
+## What a compromised session key can do
+
+Spend up to what is left of the current window, through the app's actions only, until the owner revokes or the session expires. Under rule A3 that money still goes where the owner agreed. It cannot transfer the owner's funds to itself, raise its own limits, or touch anything outside the allowance.
+
+## Status
+
+Draft. The library and one example app pass their Move tests and an end-to-end run on a local Sui network. The library is published on Sui mainnet (package `0x7f25fcf3e7bcb1fb3fcf535f52bb96f978e8caea5e9a741079c673c755b2c27e`), upgradeable by its publisher. No app has run a real session on it yet and it has not had an independent audit.
