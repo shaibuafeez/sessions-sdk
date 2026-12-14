@@ -1,6 +1,6 @@
 {
   "name": "@yosuku/sessions",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Sessions for any Sui protocol, on native allowances: a person approves a spending limit once in their own wallet, and a session key acts inside it through your Move module. It never holds their key.",
   "license": "MIT",
   "repository": {
@@ -32,6 +32,7 @@
     "dist",
     "README.md",
     "SPEC.md",
+    "SKILL.md",
     "examples",
     "move/sessions/sources",
     "move/sessions/Move.toml",

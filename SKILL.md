@@ -1,0 +1,195 @@
+---
+name: sui-sessions
+description: Add approve-once session keys to a Sui protocol with @yosuku/sessions. A person approves a spending limit once in their own wallet (an amount per action, per week, and an end date), and a session key (a bot, a browser tab, a device, an AI agent) then acts for them inside that limit, through the protocol's own Move module only. Use for auto-pay, subscriptions, recurring buys, trading or betting bots, AI agents that spend for a user, popup-free or one-click flows, "session keys", "spending limits" or "allowances" on Sui.
+---
+
+# Sessions on Sui with @yosuku/sessions
+
+You are adding sessions to a Sui protocol. When you are done:
+
+- the person approves once, in their own wallet: an amount per action, an amount per window (a week by default), and an end date;
+- a session key acts for them without popups, through one function of the protocol's own Move module;
+- Sui's allowance and the `yosuku_sessions` library refuse anything outside the limit, and the owner can pause or revoke at any time, from any wallet.
+
+Source, spec and a working example: https://github.com/shaibuafeez/sessions-sdk. The rules every app must keep are in `SPEC.md` there. Read it before writing the module.
+
+## 0. Before you start
+
+1. Run `sui --version`. You need **1.82 or newer**: allowances do not exist before it, and every test fails with `UNEXPECTED_VERIFIER_ERROR` (code 2017) in `sui::funds_accumulator`. If it is older, ask the user to update (`brew upgrade sui`, or `suiup`).
+2. Run `node --version`. You need Node 20 or newer.
+3. Settle two things with the user before writing any Move. Ask if they did not say:
+   - **The one action** the session key may take (charge a subscription, buy a coin, place an order, deposit into a vault).
+   - **Where the money ends up.** It must be one of: the owner's own address; a destination the owner fixes when they approve; or a position only the owner can withdraw. The session key must never choose a recipient. If the user wants that, explain that it lets a leaked key drain the allowance to itself, and stop.
+
+## 1. Scaffold
+
+**A new app.** Run this and you have a module that already follows the standard, with passing tests:
+
+```bash
+npx @yosuku/sessions init <name>        # lower case with underscores: tips, auto_save, my_bot
+cd <name>/move/<name> && sui move test
+```
+
+It writes `move/<name>/` (your module and tests), `move/vendor/yosuku_sessions/` (the library, with its mainnet publish record), `sessions.config.json` and `example.mjs`.
+
+**An existing Move package.** Vendor the library beside it instead:
+
+1. `npm install @yosuku/sessions @mysten/sui`
+2. Copy `node_modules/@yosuku/sessions/move/sessions/` to `move/vendor/yosuku_sessions/`, **including `Published.toml`**. That file makes your package link to the library already on mainnet instead of publishing a second copy.
+3. In your `Move.toml`, under `[dependencies]`: `yosuku_sessions = { local = "../vendor/yosuku_sessions" }` (adjust the path).
+4. Your `sui` and `std` dependencies must resolve to the same framework as the library's `Move.toml` (git `MystenLabs/sui`, rev `719fb2960ccfbf9f4d33041f8ea5146d30671696`). If the build reports conflicting dependencies, align them.
+
+## 2. Write the module
+
+Follow this shape exactly: the client calls these functions by position.
+
+```move
+module my_protocol::my_app;
+
+use std::internal;
+use sui::allowance::{Allowance, AllowanceProposal, AllowanceWithdrawal};
+use sui::balance::Balance;
+use sui::clock::Clock;
+use sui::coin;
+use sui::dynamic_field as df;
+use yosuku_sessions::session::{Self, Registry, Session};
+
+/// A1. One app type: a struct with `drop` and nothing else.
+public struct MyApp has drop {}
+
+/// What this app remembers about a session. Here: the destination the owner fixed.
+public struct Destination has copy, drop, store {}
+
+/// A2. Owner-signed, once. Shape: (registry, proposal, max_spend, ...yours, clock, ctx). One type argument: the coin.
+public fun open<C>(registry: &mut Registry, proposal: AllowanceProposal<Balance<C>>, max_spend: u64, destination: address, clock: &Clock, ctx: &mut TxContext) {
+    let mut s = session::open<C, MyApp>(registry, proposal, max_spend, internal::permit<MyApp>(), clock, ctx);
+    df::add(session::uid_mut(&mut s, internal::permit<MyApp>()), Destination {}, destination);
+    session::share(s);
+}
+
+/// A2. Session-key-signed. Shape: (session, allowance, withdrawal, ...yours, clock, ctx). One type argument: the coin.
+/// The money comes only from `session::spend`.
+public fun act<C>(s: &mut Session<MyApp>, allowance: &mut Allowance<Balance<C>>, withdrawal: AllowanceWithdrawal<Balance<C>>, clock: &Clock, ctx: &mut TxContext) {
+    let money = session::spend(s, allowance, withdrawal, internal::permit<MyApp>(), clock, ctx);
+    // A3. The one action. `money` must end where the owner agreed, never at an address the key passes in.
+    coin::send_funds(coin::from_balance(money, ctx), destination(s));
+}
+
+public fun destination(s: &Session<MyApp>): address { *df::borrow(session::uid(s), Destination {}) }
+```
+
+The rules, from `SPEC.md`:
+
+- **A1.** One app type, `has drop`, named after the app. The client assumes the module name in PascalCase (`my_app` becomes `MyApp`); otherwise pass `appType` to `defineApp`.
+- **A2.** The two shapes above. Your own arguments go between `max_spend` and `clock` in `open`, and between `withdrawal` and `clock` in each action.
+- **A3.** The money has a stated destination. Say which kind in the module's doc comment.
+- **A4.** Anything an action produces (bought coins, change, winnings, refunds) goes to the owner, or is held where only the owner can take it.
+- **A5.** Never expose a function that returns your app's permit, or a session's `&mut UID`, to another module.
+- **A6.** If the package is upgradeable, tell the user that their app's page must say so, and who holds the upgrade key.
+
+The owner's controls already exist in the library (`session::pause`, `resume`, `set_max_spend`, and Sui's `allowance::revoke`). Do not write your own.
+
+## 3. Test
+
+Start from the tests `init` writes (`move/<name>/tests/`). They use `allowance::propose_for_app`, `allowance::new_withdrawal_for_testing` and `test_scenario`. Keep at least these four, adapted to your action:
+
+| Test | Expect |
+| --- | --- |
+| The key acts | The money is exactly where the owner agreed, and the session key holds none of it |
+| One action over `max_spend` | Abort `4` in `yosuku_sessions::session` |
+| Someone other than the key acts | Abort `2` in `yosuku_sessions::session` |
+| Spending past the window | Abort `sui::allowance::EExceedsRateLimit` |
+
+Add a test for every rule your action adds (a slippage bound, a fixed pool, a minimum). Run `sui move test` and do not continue until it passes.
+
+## 4. Try it on a local network
+
+Do this before anything touches mainnet. The repository's `test/local.e2e.mjs` is a complete working run to copy.
+
+1. In another terminal: `sui start --with-faucet --force-regenesis`.
+2. Build with the library bundled in (it is not published locally): `sui move build --dump-bytecode-as-base64 --with-unpublished-dependencies --path move/<name>`, then publish those modules in a transaction (see the test file).
+3. Use the published package as both your app and the library:
+
+```ts
+const app = defineApp(
+  { package: pkg, module: '<name>', coinType: '0x2::sui::SUI', network: 'localnet', sessions: { package: pkg, registry } },
+  { grpcUrl: 'http://127.0.0.1:9000' },
+);
+```
+
+`registry` is the object of type `<pkg>::session::Registry` created by the publish. On a local network, pass `owner` to `app.act()` yourself: `ownerOf` reads mainnet's event index.
+
+## 5. Publish (the user's step)
+
+Publishing to mainnet spends SUI from the user's own CLI wallet. **Ask before you run it.** From `move/<name>`: `sui client publish`. Put the package id into `sessions.config.json` (or your `defineApp` call). On mainnet the client already knows the library's ids (package `0x7f25fcf3e7bcb1fb3fcf535f52bb96f978e8caea5e9a741079c673c755b2c27e`, registry `0x0d80a707c5b0cc12f68d879c0248192f8071347b4ff75fadc05c9c5242a0e2bd`). It is not published on testnet; there, pass `sessions: { package, registry }` from your own publish of the library.
+
+## 6. The client
+
+```ts
+import { defineApp, newSessionKey, sessionKeyFromSecret, deriveSessionKey } from '@yosuku/sessions';
+
+const USDC = '0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC';   // 6 decimals
+const app = defineApp({ package: '0x…', module: 'my_app', coinType: USDC });
+
+// The session key. Store `secret` in an environment variable or secret store, never in code, logs or chat.
+const { key, secret } = newSessionKey();        // later: sessionKeyFromSecret(secret)
+// Many users? deriveSessionKey(masterSecret, userId) gives each one their own key from one 32-byte secret.
+
+// The owner's one approval: a Transaction for THEIR wallet to sign (dapp-kit, Slush, any Sui wallet).
+const approval = await app.openTx({
+  owner, agent: key.toSuiAddress(),
+  maxSpend: 10_000_000n, perWindow: 25_000_000n, days: 30,   // $10 an action, $25 a week, 30 days
+  label: 'My app',                                           // shown in wallets
+  extra: (tx) => [tx.pure.address(destination)],             // your open's own arguments, in order
+});
+
+// From then on, the key's whole turn in one line. It simulates first; a refusal signs nothing.
+const digest = await app.act({ signer: key, fn: 'act', amount: 5_000_000n });
+
+// Reading and the owner's controls (owner-signed, in their wallet):
+const all = await app.sessions(owner);                       // each 'on' | 'paused' | 'expired' | 'revoked'
+const live = await app.session(owner, key.toSuiAddress());   // or null
+const pause = app.manageTx(live!, 'pause');                  // 'resume' | 'revoke' | { maxSpend: 5_000_000n }
+```
+
+Things that trip people up:
+
+- **Amounts are in the coin's smallest unit.** USDC has 6 decimals: $5 is `5_000_000n`. SUI has 9.
+- **Gas.** The session key pays its own gas. Send its address a little SUI (0.1 SUI lasts a long time). It never holds the owner's money.
+- **Address balance.** Allowances spend the owner's address balance. `openTx` moves their coins of that type there in the same signature. Money they deposit later as coin objects needs the same move before a session can spend it.
+- **Your own actions in a bigger transaction:** `app.call(tx, session, fn, amount, extra)` adds the action to a transaction you build yourself; then `app.execute(tx, key)`.
+- **Two owners, one key.** Anyone can name any key in an approval (it only ever spends the namer's money). `ownerOf` refuses to guess between two; pass `owner` yourself.
+
+## 7. What the owner must see (client and wallet rules)
+
+- **C1.** Before they sign: the amount per action, per week (or window), the end date, and your package id, in their units ("$10 a charge", not `10000000`).
+- **C2.** Name sessions for people (`label`). The wallet shows the label.
+- **C3.** List their sessions with `app.sessions(owner)` and offer pause, resume and revoke for each. Revoke must keep working even if your app is gone: it is Sui's own `allowance::revoke`.
+- **C6.** Give every action a request id and record it before sending, so a retry cannot act twice.
+
+## Errors
+
+| Error | Meaning |
+| --- | --- |
+| `yosuku_sessions::session` abort 1 | Not the owner: the approval is funded by another wallet, or someone else tried to pause, resume or change the cap |
+| abort 2 | Not the session key |
+| abort 3 | The session is paused |
+| abort 4 | Over the per-spend cap (`max_spend`) |
+| abort 5 | The withdrawal is from a different allowance (another funder, key or name) |
+| abort 6 / 7 | The allowance has no end date (or it has passed) / no rate limit. Every session needs both |
+| abort 8 | Bad session key: none, the owner's own address, or `0x0` |
+| abort 9 | A zero amount or a zero cap |
+| abort 10 | That allowance name is already used |
+| abort 11 | Wrong coin |
+| `sui::allowance::EExceedsRateLimit` | Over the window's limit |
+| `UNEXPECTED_VERIFIER_ERROR` in `sui::funds_accumulator` | The Sui CLI is older than 1.82 |
+| "Refused by the chain's own simulation; nothing was signed" | `act` or `execute` simulated, the chain said no, and nothing was sent |
+
+## Hard rules for you
+
+- Never ask for, store or sign with the owner's private key or seed phrase. The owner signs `openTx` and `manageTx` in their own wallet.
+- Never write an action that takes its recipient from the session key's arguments.
+- Never print, commit or paste a session key's secret.
+- Do not publish to mainnet or move real money without the user's explicit go-ahead. Test locally first.
+- Tell the user plainly: the library is not independently audited, and its publisher can upgrade it. No app has run a real session on the mainnet library yet.
+- If the user wants Bitcoin Higher or Lower bets on DeepBook Predict, that already exists: `@yosuku/sessions/predict` (see the README). Do not rebuild it.

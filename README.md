@@ -1,33 +1,63 @@
-# @yosuku/sessions
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/shaibuafeez/sessions-sdk/main/assets/hero-dark.png">
+  <img alt="Approve once. Act inside the limit. A session card for a subscription: up to $10 a charge, $20 of $25 spent this week, ends 13 Jan 2027, can only call charge(). A $5 charge by the session key goes through. An $8 charge is refused for going over this week's limit." src="https://raw.githubusercontent.com/shaibuafeez/sessions-sdk/main/assets/hero-light.png">
+</picture>
 
-Sessions for any Sui protocol, on native allowances.
+<p align="center">
+  <a href="https://www.npmjs.com/package/@yosuku/sessions"><img alt="npm version" src="https://img.shields.io/npm/v/@yosuku/sessions?style=flat-square&color=141210&label=npm"></a>
+  <img alt="Live on Sui mainnet" src="https://img.shields.io/badge/Sui-mainnet-141210?style=flat-square">
+  <img alt="MIT licence" src="https://img.shields.io/badge/licence-MIT-141210?style=flat-square">
+  <img alt="Not independently audited yet" src="https://img.shields.io/badge/audit-not%20yet-E04D26?style=flat-square">
+</p>
 
-A person approves a spending limit once, in their own wallet. After that a session key (your bot, a browser, a robot) acts for them inside that limit, through **your** Move module and nothing else. It never holds their key or their money.
+<p align="center">
+  <a href="#start-in-one-command">Start</a> &nbsp;·&nbsp;
+  <a href="#how-a-session-works">How it works</a> &nbsp;·&nbsp;
+  <a href="#your-move-module">Move</a> &nbsp;·&nbsp;
+  <a href="#your-client">Client</a> &nbsp;·&nbsp;
+  <a href="#for-ai-agents">For agents</a> &nbsp;·&nbsp;
+  <a href="SPEC.md">The standard</a>
+</p>
 
-You write two small Move functions. This gives you the rest: the on-chain session, the limits, the owner's controls, the TypeScript client, and a [standard](SPEC.md) so every app's sessions look and behave the same.
+<br>
 
-## Why
+A person approves a spending limit once, in their own wallet. After that a session key (your bot, a browser tab, a device, an agent) acts for them inside that limit, through **your** Move module and nothing else. Their money stays in their wallet until the moment of each spend, and the key never touches their private key.
 
-Most bots work by holding a private key: they make a wallet for you and keep its key, or you paste yours in. When the bot is breached, the funds go with it.
-
-A session is a separate key that Sui itself limits:
-
-- **An amount per window, a lifetime cap and an end date**, enforced by Sui's allowance.
-- **A cap on each single spend**, and pause and resume, enforced by this library.
-- **One job.** The allowance is bound to your app type, so the key can spend only through your module. What your module does with the money is your promise to the owner, in code they can read.
-- **Revocable** by the owner at any time, from any wallet, without your app.
+You write two small Move functions. This gives you the rest: the on-chain session, the limits, the owner's controls, a TypeScript client, and a [standard](SPEC.md) so every app's sessions look and behave the same.
 
 ## Start in one command
 
 ```bash
 npx @yosuku/sessions init my_app
+cd my_app/move/my_app && sui move test
 ```
 
-This writes a working app: a Move module that follows the standard, its tests, the sessions library beside it, and a script with both sides of a session. Run `sui move test` in it and it passes before you change a line. Then put your own action in `act()`.
+That writes a working app: a Move module that follows the standard, its tests, the sessions library beside it, and a script with both sides of a session. The tests pass before you change a line. Then put your own action in `act()`.
 
-You need Sui 1.82 or newer (`sui --version`). Allowances do not exist in older versions, and there every test fails with `UNEXPECTED_VERIFIER_ERROR` (code 2017, `MISSING_DEPENDENCY` in the log) in `sui::funds_accumulator`. `init` warns you when your Sui is too old.
+> [!NOTE]
+> You need Sui 1.82 or newer (`sui --version`). Allowances do not exist in older versions, and there every test fails with `UNEXPECTED_VERIFIER_ERROR` in `sui::funds_accumulator`. `init` warns you when your Sui is too old.
 
-The first `npx` run prints peer-dependency warnings from `@mysten/sui`'s own tooling (gql.tada, TypeScript). They are harmless.
+## Why a session, and not a bot wallet
+
+Most bots work by holding a private key: they make a wallet for you and keep its key, or you paste yours in. When the bot is breached, the money goes with it.
+
+| | A bot that holds a key | A session |
+| --- | --- | --- |
+| **Where the money sits** | In the bot's wallet | In the person's own wallet, until each spend |
+| **What a leaked key can do** | Take everything | Spend what is left of this week's limit, through your module only |
+| **Who enforces the limits** | The bot's own code | Sui itself, plus this library |
+| **How it ends** | Ask the bot | Revoke from any wallet, even if your app is gone |
+
+## How a session works
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/shaibuafeez/sessions-sdk/main/assets/how-dark.png">
+  <img alt="Three steps. 1, they approve once: per charge $10, per week $25, for 30 days. 2, your key acts alone with one line of code, and $5 is charged to the payee they chose. 3, Sui holds the line: an $8 charge over the weekly limit is refused, and after the owner revokes, the key can spend nothing more." src="https://raw.githubusercontent.com/shaibuafeez/sessions-sdk/main/assets/how-light.png">
+</picture>
+
+1. **They approve once.** One signature in their wallet moves their coins into their address balance, proposes a Sui allowance bound to your app type, and opens the session.
+2. **Your key acts alone.** `app.act()` finds the live session, builds your module's call, simulates it with every check on, then signs and sends.
+3. **Sui holds the line.** The window, the lifetime cap and the end date are Sui's own allowance. The per-spend cap and the pause are this library. A refused spend fails on chain, and no money moves.
 
 ## Your Move module
 
@@ -51,20 +81,24 @@ public fun charge<C>(s: &mut Session<Subscription>, allowance: &mut Allowance<Ba
 }
 ```
 
-That is the whole integration: an app type, `open`, and your action. The full file is `move/example/sources/subscription.move`.
+That is the whole integration: an app type, `open`, and your action. The full file is [`move/example/sources/subscription.move`](move/example/sources/subscription.move).
 
-`session::spend` checks the key, the pause, the allowance and the per-spend cap. Sui applies the window, the lifetime cap and the end date. The rules an app must keep (above all, where the money may go) are in [SPEC.md](SPEC.md).
+`session::spend` checks the key, the pause, the allowance and the per-spend cap. Sui applies the window, the lifetime cap and the end date. The rules an app must keep, above all where the money may go, are in [SPEC.md](SPEC.md#rules-for-an-app).
 
 ## Your client
+
+```bash
+npm install @yosuku/sessions @mysten/sui
+```
 
 ```ts
 import { defineApp, newSessionKey } from '@yosuku/sessions';
 
 const app = defineApp({ package: '0x…', module: 'subscription', coinType: USDC });
 
-const { key, secret } = newSessionKey();                // lives in your bot; store `secret`
+const { key, secret } = newSessionKey();                // lives in your bot; keep `secret` in a secret store
 
-// The owner signs once, in their wallet: $10 a charge, $25 a week, 30 days.
+// The owner signs once, in their own wallet: $10 a charge, $25 a week, 30 days.
 const approval = await app.openTx({
   owner, agent: key.toSuiAddress(), maxSpend: 10_000_000n, perWindow: 25_000_000n, days: 30,
   extra: (tx) => [tx.pure.address(payee)],              // your open function's own arguments
@@ -78,14 +112,41 @@ await app.act({ signer: key, fn: 'charge', amount: 5_000_000n });
 | --- | --- |
 | `openTx(options)` | The owner's one signature: fund the address balance, propose the allowance, call your `open`. |
 | `act({ signer, fn, amount })` | A session key's whole turn: find its session, build your action, simulate, sign, send. |
-| `call(tx, session, fn, amount)` | The same action added to a transaction you are building yourself. |
-| `sessions(owner)` / `session(owner, agent)` | Sessions with your app, read from the chain, with `on`, `paused`, `expired` or `revoked`. |
+| `call(tx, session, fn, amount)` | The same action, added to a transaction you are building yourself. |
+| `sessions(owner)` | Every session a wallet has with your app, each `on`, `paused`, `expired` or `revoked`. |
+| `session(owner, agent)` | The live session between that wallet and that key, or `null`. |
 | `ownerOf(agent)` | Who approved a key. Refuses to guess between two wallets. |
-| `manageTx(session, 'pause' \| 'resume' \| 'revoke' \| { maxSpend })` | The owner's controls. |
+| `manageTx(session, action)` | The owner's controls: `'pause'`, `'resume'`, `'revoke'` or `{ maxSpend }`. |
 
-`deriveSessionKey(master, userId)` gives one key per user from a single master secret, so a bot with a thousand users guards one secret and keeps no key table.
+- **One master secret, many users.** `deriveSessionKey(master, userId)` gives each user their own key, so a bot with a thousand users guards one secret and keeps no key table.
+- **Gas.** The session key pays its own gas, so send it a little SUI. It holds none of the owner's money.
+- **Address balance.** Allowances spend a wallet's address balance, not its coin objects. `openTx` moves the owner's coins of that type there in the same signature.
 
-Allowances spend a wallet's **address balance**, not its coin objects. `openTx` moves the owner's coins of that type into their own address balance in the same signature.
+## What a session guarantees
+
+| | Enforced by |
+| --- | --- |
+| At most a set amount per window (a week by default) | Sui's allowance |
+| At most a lifetime cap, and nothing after the end date | Sui's allowance |
+| Only the session key can spend, and only through your app type | Sui's allowance |
+| The owner can revoke at any time, with no help from your app | Sui's allowance |
+| No single spend over `max_spend` | This library |
+| A paused session spends nothing. Only the owner pauses, resumes or changes the cap | This library |
+| A session spends only from its own allowance, in its own coin | This library |
+| Only your module can open or spend your app's sessions | This library, through Move's `internal::permit` |
+
+What no standard can promise is what your module does with the money once it has it. That is your promise to the owner, in code they can read: [rule A3](SPEC.md#rules-for-an-app) says the session key may never choose a new recipient.
+
+## For AI agents
+
+[`SKILL.md`](SKILL.md) teaches a coding agent to add sessions to a protocol end to end: scaffold, write the module by the standard, test, try it on a local network, and wire up the client.
+
+```bash
+# Claude Code
+mkdir -p ~/.claude/skills/sui-sessions && curl -fsSL https://raw.githubusercontent.com/shaibuafeez/sessions-sdk/main/SKILL.md -o ~/.claude/skills/sui-sessions/SKILL.md
+```
+
+Any other agent: tell it to read `https://github.com/shaibuafeez/sessions-sdk/blob/main/SKILL.md` and add sessions to your protocol.
 
 ## What is proven, and what is not
 
@@ -93,11 +154,11 @@ Allowances spend a wallet's **address balance**, not its coin objects. `openTx` 
 - **End to end on a local Sui network** (`npm run test:local`): publish, approve, charge, every limit refused by the chain, pause, resume, lower the cap, revoke, with exact balances.
 - **The starter:** an app made by `init` passes its own Move tests unchanged.
 - **On Sui mainnet:** the library is published at `0x7f25fcf3e7bcb1fb3fcf535f52bb96f978e8caea5e9a741079c673c755b2c27e` (registry `0x0d80a707c5b0cc12f68d879c0248192f8071347b4ff75fadc05c9c5242a0e2bd`). The client knows these ids.
-- **Not yet:** no app has run a real session on the mainnet library, it is not on testnet, and it has not had an independent audit. It is upgradeable by its publisher (Yosuku).
+- **Not yet:** no app has run a real session on the mainnet library, it is not on testnet, and it has not had an independent audit. Its publisher (Yosuku) can upgrade it.
 
 ## Already live: Bitcoin Higher or Lower
 
-`@yosuku/sessions/predict` is the first app on this pattern, live on Sui mainnet with real USDC: a session key bets Bitcoin rounds on DeepBook Predict inside the owner's limit, gas paid by Yosuku's gas station. It uses its own earlier contract, not the library above.
+`@yosuku/sessions/predict` is the first app on this pattern, live on Sui mainnet with real USDC: a session key bets Bitcoin rounds on DeepBook Predict inside the owner's limit, with gas paid by Yosuku's gas station. It uses its own earlier contract, not the library above.
 
 ```ts
 import { Session } from '@yosuku/sessions/predict';
@@ -109,12 +170,12 @@ const receipt = await session.bet({ side: 'up', usd: 5, requestId: 'order-0001',
 await session.sweep();                                           // winnings can only go to the owner
 ```
 
-`examples/telegram-bot.mjs` is a complete Telegram bot on it in about fifty lines. Things to know:
+[`examples/telegram-bot.mjs`](examples/telegram-bot.mjs) is a complete Telegram bot on it in about fifty lines. Things to know:
 
-- A receipt is `queued`: the venue fills or refunds it seconds later. Queued is not filled and not won.
-- Bets go only on a round's opening price; mid-round `bet` throws `NotOpen`, or waits with `waitForOpen`.
+- A receipt is `queued`: the venue fills or refunds it seconds later. Queued is not filled, and not won.
+- Bets go only on a round's opening price. Mid-round, `bet` throws `NotOpen`, or waits with `waitForOpen`.
 - `requestId` makes a bet safe to retry, with a durable store (`fileStore` from `@yosuku/sessions/node`).
-- That contract is upgradeable by Yosuku and not independently audited; prices and gas come from Yosuku's servers.
+- That contract is upgradeable by Yosuku and not independently audited. Prices and gas come from Yosuku's servers.
 
 ## Tests
 
@@ -124,4 +185,6 @@ npm run test:local   # needs: sui start --with-faucet --force-regenesis (Sui 1.8
 npm run test:live    # the Predict app against mainnet, by simulation and dry run only
 ```
 
-MIT
+## Licence
+
+MIT, © 2026 Quill Labs. Built by the team behind [Yosuku](https://yosuku.xyz).
