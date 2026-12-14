@@ -115,12 +115,14 @@ import { defineApp, newSessionKey } from '@yosuku/sessions';
 
 const app = defineApp({ package: '0x…', module: 'subscription', coinType: USDC });
 
-const { key, secret } = newSessionKey();                // lives in your bot; keep `secret` in a secret store
+// The session key lives in your bot. Keep `secret` in a secret store.
+const { key, secret } = newSessionKey();
 
 // The owner signs once, in their own wallet: $10 a charge, $25 a week, 30 days.
 const approval = await app.openTx({
-  owner, agent: key.toSuiAddress(), maxSpend: 10_000_000n, perWindow: 25_000_000n, days: 30,
-  extra: (tx) => [tx.pure.address(payee)],              // your open function's own arguments
+  owner, agent: key.toSuiAddress(),
+  maxSpend: 10_000_000n, perWindow: 25_000_000n, days: 30,
+  extra: (tx) => [tx.pure.address(payee)],   // your open function's own arguments
 });
 
 // From then on the key acts alone. One line.
@@ -129,13 +131,13 @@ await app.act({ signer: key, fn: 'charge', amount: 5_000_000n });
 
 | Call | What it does |
 | --- | --- |
-| `openTx(options)` | The owner's one signature: fund the address balance, propose the allowance, call your `open`. |
-| `act({ signer, fn, amount })` | A session key's whole turn: find its session, build your action, simulate, sign, send. |
-| `call(tx, session, fn, amount)` | The same action, added to a transaction you are building yourself. |
-| `sessions(owner)` | Every session a wallet has with your app, each `on`, `paused`, `expired` or `revoked`. |
-| `session(owner, agent)` | The live session between that wallet and that key, or `null`. |
-| `ownerOf(agent)` | Who approved a key. Refuses to guess between two wallets. |
-| `manageTx(session, action)` | The owner's controls: `'pause'`, `'resume'`, `'revoke'` or `{ maxSpend }`. |
+| `openTx()` | The owner's one signature: fund the address balance, propose the allowance, call your `open`. |
+| `act()` | A session key's whole turn, from `{ signer, fn, amount }`: find its session, build your action, simulate, sign, send. |
+| `call()` | The same action, added to a transaction you are building yourself. |
+| `sessions()` | Every session a wallet has with your app, each `on`, `paused`, `expired` or `revoked`. |
+| `session()` | The live session between one wallet and one key, or `null`. |
+| `ownerOf()` | Who approved a key. Refuses to guess between two wallets. |
+| `manageTx()` | The owner's controls: `'pause'`, `'resume'`, `'revoke'` or `{ maxSpend }`. |
 
 - **One master secret, many users.** `deriveSessionKey(master, userId)` gives each user their own key, so a bot with a thousand users guards one secret and keeps no key table.
 - **Gas.** The session key pays its own gas, so send it a little SUI. It holds none of the owner's money.
@@ -143,7 +145,7 @@ await app.act({ signer: key, fn: 'charge', amount: 5_000_000n });
 
 ## What a session guarantees
 
-| | Enforced by |
+| Guarantee | Enforced by |
 | --- | --- |
 | At most a set amount per window (a week by default) | Sui's allowance |
 | At most a lifetime cap, and nothing after the end date | Sui's allowance |
@@ -162,7 +164,9 @@ What no standard can promise is what your module does with the money once it has
 
 ```bash
 # Claude Code
-mkdir -p ~/.claude/skills/sui-sessions && curl -fsSL https://raw.githubusercontent.com/shaibuafeez/sessions-sdk/main/SKILL.md -o ~/.claude/skills/sui-sessions/SKILL.md
+mkdir -p ~/.claude/skills/sui-sessions
+curl -fsSL https://raw.githubusercontent.com/shaibuafeez/sessions-sdk/main/SKILL.md \
+  -o ~/.claude/skills/sui-sessions/SKILL.md
 ```
 
 Any other agent: tell it to read `https://github.com/shaibuafeez/sessions-sdk/blob/main/SKILL.md` and add sessions to your protocol.
@@ -183,10 +187,15 @@ Any other agent: tell it to read `https://github.com/shaibuafeez/sessions-sdk/bl
 import { Session } from '@yosuku/sessions/predict';
 
 const { session } = Session.create();
-session.approvalLink({ perBet: 5, perWeek: 25, days: 30 });     // the person approves in their wallet
+
+// The person approves in their own wallet: $5 a bet, $25 a week, 30 days.
+session.approvalLink({ perBet: 5, perWeek: 25, days: 30 });
 await session.waitForOwner();
+
 const receipt = await session.bet({ side: 'up', usd: 5, requestId: 'order-0001', waitForOpen: true });
-await session.sweep();                                           // winnings can only go to the owner
+
+// Winnings can only go to the owner.
+await session.sweep();
 ```
 
 [`examples/telegram-bot.mjs`](examples/telegram-bot.mjs) is a complete Telegram bot on it in about fifty lines. Things to know:
