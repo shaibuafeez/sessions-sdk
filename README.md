@@ -192,7 +192,9 @@ const { session } = Session.create();
 session.approvalLink({ perBet: 5, perWeek: 25, days: 30 });
 await session.waitForOwner();
 
-const receipt = await session.bet({ side: 'up', usd: 5, requestId: 'order-0001', waitForOpen: true });
+const receipt = await session.bet({
+  side: 'up', usd: 5, requestId: 'order-0001', waitForOpen: true,
+});
 
 // Winnings can only go to the owner.
 await session.sweep();
@@ -209,9 +211,11 @@ await session.sweep();
 
 ```bash
 npm test             # offline
-npm run test:local   # needs: sui start --with-faucet --force-regenesis (Sui 1.82 or newer; SUI_BIN=/path/to/sui picks one)
+npm run test:local   # a whole session on a local Sui network (see below)
 npm run test:live    # the Predict app against mainnet, by simulation and dry run only
 ```
+
+`test:local` needs a local network running in another terminal: `sui start --with-faucet --force-regenesis` (Sui 1.82 or newer; `SUI_BIN=/path/to/sui` picks one).
 
 ## Licence
 
