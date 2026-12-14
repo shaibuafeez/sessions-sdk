@@ -64,20 +64,39 @@ Most bots work by holding a private key: they make a wallet for you and keep its
 ```move
 module my_protocol::subscription;
 
-/// Your app type. Only this module can make its permit, so only this module can open or spend its sessions.
+/// Your app type. Only this module can make its permit,
+/// so only this module can open or spend its sessions.
 public struct Subscription has drop {}
 
 /// Owner-signed, once.
-public fun open<C>(registry: &mut Registry, proposal: AllowanceProposal<Balance<C>>, max_spend: u64, payee: address, clock: &Clock, ctx: &mut TxContext) {
-    let mut s = session::open<C, Subscription>(registry, proposal, max_spend, internal::permit<Subscription>(), clock, ctx);
+public fun open<C>(
+    registry: &mut Registry,
+    proposal: AllowanceProposal<Balance<C>>,
+    max_spend: u64,
+    payee: address,
+    clock: &Clock,
+    ctx: &mut TxContext,
+) {
+    let mut s = session::open<C, Subscription>(
+        registry, proposal, max_spend, internal::permit<Subscription>(), clock, ctx,
+    );
     df::add(session::uid_mut(&mut s, internal::permit<Subscription>()), Payee {}, payee);
     session::share(s);
 }
 
 /// Session-key-signed, as often as the limits allow.
-public fun charge<C>(s: &mut Session<Subscription>, allowance: &mut Allowance<Balance<C>>, withdrawal: AllowanceWithdrawal<Balance<C>>, clock: &Clock, ctx: &mut TxContext) {
-    let money = session::spend(s, allowance, withdrawal, internal::permit<Subscription>(), clock, ctx);
-    coin::send_funds(coin::from_balance(money, ctx), payee(s));     // the one thing this session can do
+public fun charge<C>(
+    s: &mut Session<Subscription>,
+    allowance: &mut Allowance<Balance<C>>,
+    withdrawal: AllowanceWithdrawal<Balance<C>>,
+    clock: &Clock,
+    ctx: &mut TxContext,
+) {
+    let money = session::spend(
+        s, allowance, withdrawal, internal::permit<Subscription>(), clock, ctx,
+    );
+    // The one thing this session can do: pay the payee the owner chose.
+    coin::send_funds(coin::from_balance(money, ctx), payee(s));
 }
 ```
 
