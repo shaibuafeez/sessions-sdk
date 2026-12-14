@@ -66,6 +66,15 @@ Most bots work by holding a private key: they make a wallet for you and keep its
 2. **Your key acts alone.** `app.act()` finds the live session, builds your module's call, simulates it with every check on, then signs and sends.
 3. **Sui holds the line.** The window, the lifetime cap and the end date are Sui's own allowance. The per-spend cap and the pause are this library. A refused spend fails on chain, and no money moves.
 
+### What lives where
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/shaibuafeez/sessions-sdk/fc82bcb19e5a1fc2d323a4a22ead2f7f71f120b6/assets/arch-dark.png">
+  <img alt="Architecture. Off chain: the session key (your bot, browser or agent), which signs each action and holds none of the owner's money, and the owner's wallet, which signs once to approve and can pause, resume or revoke. On Sui: your Move module, the only code holding your app's permit, with open() and act(); the Session object from yosuku_sessions, holding which key, the per-spend cap and the pause; and Sui's own Allowance, holding the weekly limit, lifetime cap and end date, bound to your app type. Flow: 1 the owner approves once; 2 the key calls act(); 3 your module calls spend, which checks the key, pause and cap; 4 the allowance withdraws, with Sui checking the week, lifetime and end date; 5 the money goes to the destination your module states." src="https://raw.githubusercontent.com/shaibuafeez/sessions-sdk/fc82bcb19e5a1fc2d323a4a22ead2f7f71f120b6/assets/arch-light.png">
+</picture>
+
+Three things live on chain. **Your module** is the only code that can open or spend your app's sessions. **The Session** remembers the key, the per-spend cap and the pause. **Sui's Allowance** holds the weekly limit, the lifetime cap and the end date. The owner's money stays in their own wallet until step 4.
+
 ## Your Move module
 
 ```move
