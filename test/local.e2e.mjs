@@ -7,7 +7,10 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { Ed25519Keypair } from '@mysten/sui/keypairs/ed25519';
 import { Transaction } from '@mysten/sui/transactions';
-import { defineApp, newSessionKey } from '../dist/index.js';
+import { createHash } from 'node:crypto';
+import { normalizeSuiAddress, toBase64 } from '@mysten/sui/utils';
+import { defineApp, memoryStore, newSessionKey } from '../dist/index.js';
+import { fingerprint } from '../dist/app.js';
 
 const RPC = process.env.LOCAL_RPC ?? 'http://127.0.0.1:9000', FAUCET = process.env.LOCAL_FAUCET ?? 'http://127.0.0.1:9123';
 const SUI_BIN = process.env.SUI_BIN ?? 'sui';
@@ -43,14 +46,22 @@ const registry = Object.entries(types).find(([, t]) => /::session::Registry$/.te
 step(`published the sessions library and the subscription example`);
 
 // The whole client config: your package, your module. The app type and the open function follow the standard.
-const app = defineApp({ package: pkg, module: 'subscription', coinType: SUI, network: 'localnet', sessions: { package: pkg, registry } }, { grpcUrl: RPC });
+const store = memoryStore();
+const app = defineApp({ package: pkg, module: 'subscription', coinType: SUI, network: 'localnet', sessions: { package: pkg, registry } }, { grpcUrl: RPC, store });
 const send = (tx, signer) => app.execute(tx, signer);
 const fails = async (p, why) => { await assert.rejects(p, why); };
 
 // 2. The owner approves once: at most 1 SUI a charge, 2 SUI a week, for one day, payable to the shop only. The same
 //    signature moves exactly what the session can ever spend (2 SUI) into their address balance, and no more.
 const ownerFunds = async () => BigInt((await client.getBalance({ owner: owner.toSuiAddress(), coinType: SUI })).balance.addressBalance);
-await send(await app.openTx({ owner: owner.toSuiAddress(), agent: biller.toSuiAddress(), maxSpend: ONE, perWindow: 2n * ONE, days: 1, label: 'Shop plan', extra: (tx) => [tx.pure.address(shop)] }), owner);
+const plan = { owner: owner.toSuiAddress(), agent: biller.toSuiAddress(), maxSpend: ONE, perWindow: 2n * ONE, days: 1, label: 'Shop plan', extra: (tx) => [tx.pure.address(shop)] };
+// A session worth more than the wallet holds is refused before anything is built.
+const huge = { ...plan, perWindow: 10n ** 9n * ONE };
+assert.ok((await app.funding(huge)).short > 0n);
+await assert.rejects(app.openTx(huge), /could spend up to .* but the wallet can put in/);
+assert.deepEqual(await app.funding(plan), { cap: 2n * ONE, inAddressBalance: 0n, moving: 2n * ONE, short: 0n });
+step('a session worth more than the wallet holds is refused before signing');
+await send(await app.openTx(plan), owner);
 let s = await app.session(owner.toSuiAddress(), biller.toSuiAddress());
 assert.ok(s && s.state === 'on' && s.maxSpend === ONE && s.allowance);
 assert.equal((await app.sessions(owner.toSuiAddress())).length, 1);
@@ -83,6 +94,22 @@ await assert.rejects(app.act({ ...order, amount: ONE / 4n }), /different action/
 assert.equal(await balance(shop), ONE / 2n);
 step('a retried request id charges once');
 
+// A charge cut off after it was signed and recorded, before it reached Sui (a crash, a dropped connection). The retry
+// finds it is not on chain and sends the same signed bytes; a second retry finds it on chain. It charges once.
+const cut = { ...order, amount: ONE / 4n, requestId: 'shop-charge-0002' };
+const ctx = new Transaction(); ctx.setSender(biller.toSuiAddress());
+app.call(ctx, s, 'charge', cut.amount);
+const cbytes = await ctx.build({ client });
+const { signature: csig } = await biller.signTransaction(cbytes);
+const cdigest = await Transaction.from(cbytes).getDigest();
+const hex = (x) => createHash('sha256').update(x).digest('hex');
+const ckey = `act/${hex(`${normalizeSuiAddress(pkg)}::subscription::Subscription:${owner.toSuiAddress()}:${biller.toSuiAddress()}:${cut.requestId}`)}`;
+await store.put(ckey, { state: 'pending', digest: cdigest, print: await fingerprint('charge', cut.amount), bytes: toBase64(cbytes), signature: csig });
+assert.equal(await app.act(cut), cdigest);
+assert.equal(await app.act(cut), cdigest);
+assert.equal(await balance(shop), ONE / 2n + ONE / 4n);
+step('a charge cut off before it reached Sui is finished by the retry, once');
+
 // 4. Every limit holds, on the chain, not just in this client.
 assert.throws(() => app.spendArgs(new Transaction(), s, 2n * ONE), /at most/);
 await fails(send(charge(s, ONE + 1n, { raw: true }), biller), /abort code: 4.*session::spend/s);
@@ -92,7 +119,7 @@ await fails(send(charge(s, ONE / 4n), owner), /not the spender|abort code: 2/);
 step('a stranger, and the owner acting as the key, are refused');
 await send(charge(s, ONE), biller);
 await fails(send(charge(s, ONE), biller), /allowance|rate|limit|reservation|abort/i);
-await send(charge(s, ONE / 2n), biller);
+await send(charge(s, ONE / 4n), biller);
 assert.equal(await balance(shop), 2n * ONE);
 await fails(send(charge(s, 1n), biller), /allowance|rate|limit|reservation|abort/i);
 assert.equal(await ownerFunds(), fundsAtStart - 2n * ONE);

@@ -138,6 +138,7 @@ const { key, secret } = newSessionKey();        // later: sessionKeyFromSecret(s
 // Many users? deriveSessionKey(masterSecret, userId) gives each one their own key from one 32-byte secret.
 
 // The owner's one approval: a Transaction for THEIR wallet to sign (dapp-kit, Slush, any Sui wallet).
+// app.funding(sameOptions) first tells you what it puts in and what is short; show the owner.
 const approval = await app.openTx({
   owner, agent: key.toSuiAddress(),
   maxSpend: 10_000_000n, perWindow: 25_000_000n, days: 30,   // $10 an action, $25 a week, 30 days
@@ -146,7 +147,8 @@ const approval = await app.openTx({
 });
 
 // Store `owner` with the key when they approve. From then on, the key's whole turn in one call.
-// It simulates first; a refusal signs nothing. Reuse the requestId on a retry: it never acts twice.
+// It simulates first; a refusal signs nothing. requestId is required: name the action (an order id) and reuse it on a
+// retry. A retry of a cut-off attempt finds it on chain, or sends the same signed transaction again; never twice.
 const digest = await app.act({ signer: key, owner, fn: 'act', amount: 5_000_000n, requestId: 'order-0001' });
 
 // Reading and the owner's controls (owner-signed, in their wallet):
@@ -159,7 +161,7 @@ Things that trip people up:
 
 - **Amounts are in the coin's smallest unit.** USDC has 6 decimals: $5 is `5_000_000n`. SUI has 9.
 - **Gas.** The session key pays its own gas. Send its address a little SUI (0.1 SUI lasts a long time). It never holds the owner's money.
-- **Address balance.** Allowances spend the owner's address balance. `openTx` moves only what the session can ever spend there (its lifetime cap, less what is already in it), in the same signature; for SUI it takes that from the gas coin and leaves 0.1 SUI for gas. Money they deposit later as coin objects needs the same move before a session can spend it.
+- **Address balance.** Allowances spend the owner's address balance. `openTx` moves only what the session can ever spend there (its lifetime cap, less what is already in it), in the same signature; for SUI it takes that from the gas coin and leaves 0.1 SUI for gas. If the wallet holds less than the lifetime cap, `openTx` refuses; lower `lifetimeCap` or pass `ifShort: 'fund-part'`. Money they deposit later as coin objects needs the same move before a session can spend it.
 - **Your own actions in a bigger transaction:** `app.call(tx, session, fn, amount, extra)` adds the action to a transaction you build yourself; then `app.execute(tx, key)`.
 - **The owner is yours to keep.** `act` always takes `owner`. Anyone can name any key in an approval (it only ever spends the namer's money), so a lookup by key can turn ambiguous at any time. Save the owner when they approve; `ownerOf(agent)` finds it once and refuses to guess between two.
 
@@ -168,7 +170,7 @@ Things that trip people up:
 - **C1.** Before they sign: the amount per action, per week (or window), the end date, and your package id, in their units ("$10 a charge", not `10000000`).
 - **C2.** Name sessions for people (`label`). The wallet shows the label.
 - **C3.** List their sessions with `app.sessions(owner)` and offer pause, resume and revoke for each. Revoke must keep working even if your app is gone: it is Sui's own `allowance::revoke`.
-- **C6.** Give every action a request id and record it before sending, so a retry cannot act twice. `app.act({ ..., requestId })` does this with the `store` you pass to `defineApp`.
+- **C6.** Give every action a request id and record it before sending, so a retry cannot act twice. `app.act` requires `requestId` and does this with the `store` you pass to `defineApp`.
 
 ## Errors
 
@@ -188,8 +190,10 @@ Things that trip people up:
 | `UNEXPECTED_VERIFIER_ERROR` in `sui::funds_accumulator` | The Sui CLI is older than 1.82 |
 | "Refused by the chain's own simulation; nothing was signed" | `act` or `execute` simulated, the chain said no, and nothing was sent |
 | "Pass owner: the wallet that approved this key" | `act` was called without the owner's address |
-| "This requestId belongs to a different action" | The id was used before for another function or amount. Nothing was sent |
-| "This request is already pending or uncertain" | An earlier try with this id may have run. Check its digest on chain before doing anything else |
+| "Pass a requestId" | `act` was called without one. Name the action (an order id) and reuse it on a retry |
+| "This requestId belongs to a different action" | The id was used before for another function, amount or extra arguments. Nothing was sent |
+| "is not on chain, and Sui would not take its signed copy again" | An earlier try was cut off and can no longer run as signed (usually the key has sent other transactions since). Check its digest on chain before sending it under a new id |
+| "This session could spend up to ..., but the wallet can put in ..." | `openTx` found less than the lifetime cap. Lower `lifetimeCap`, add funds, or pass `ifShort: 'fund-part'` |
 
 ## Hard rules for you
 

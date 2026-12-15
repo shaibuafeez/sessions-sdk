@@ -71,9 +71,9 @@ public struct Subscription has drop {}
 
 **C5. Simulate before signing.** A session key's transaction is simulated with checks on; a refusal is reported with nothing signed.
 
-**C6. Idempotent actions.** A bot gives every action a request id and records it before sending, so a retry cannot act twice.
+**C6. Idempotent actions.** A bot gives every action a request id and records the signed transaction before sending, so a retry cannot act twice. The id is bound to the whole action (function, amount, arguments). A retry of an attempt that was cut off looks it up on chain first, and may send the same signed bytes again, which Sui runs at most once.
 
-**C7. Address balance.** Allowances spend the owner's address balance, not coin objects. The approval moves only what the session can ever spend (its lifetime cap, less what the address balance already holds) into the owner's own address balance, and leaves the rest of their coins alone. Tell the owner when later deposits need the same.
+**C7. Address balance.** Allowances spend the owner's address balance, not coin objects. The approval moves only what the session can ever spend (its lifetime cap, less what the address balance already holds) into the owner's own address balance, and leaves the rest of their coins alone. If the wallet holds less than that, the client says so before the owner signs, and opens a part-funded session only when the app asks for one. Tell the owner when later deposits need the same.
 
 ## Objects and events
 

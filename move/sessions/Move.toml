@@ -1,7 +1,7 @@
 [package]
 name = "yosuku_sessions"
 edition = "2024"
-version = "0.2.0"
+version = "0.3.0"
 implicit-dependencies = false
 
 [dependencies]

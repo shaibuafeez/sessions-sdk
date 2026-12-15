@@ -213,8 +213,8 @@ export const approval = (owner, destination) => app.openTx({
   label: '${Type}', extra: (tx) => [tx.pure.address(destination)],
 });
 
-// 3. From then on the key acts alone, inside the limit. Store the owner's address when they approve, and give each
-//    action a request id: a retry with the same id never acts twice (pass a durable store to defineApp in a bot).
+// 3. From then on the key acts alone, inside the limit. Store the owner's address when they approve, and name each
+//    action with a request id (an order id): a retry with the same id never acts twice (pass a durable store in a bot).
 export const act = (owner, amount, requestId) => app.act({ signer: key, owner, fn: 'act', amount, requestId });
 
 // 4. The owner stays in charge: pause, resume, lower the cap, or end it.

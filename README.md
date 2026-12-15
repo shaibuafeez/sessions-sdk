@@ -153,7 +153,8 @@ await app.act({
 | Call | What it does |
 | --- | --- |
 | `openTx()` | The owner's one signature: move what the session can spend into the address balance, propose the allowance, call your `open`. |
-| `act()` | A session key's whole turn, from `{ signer, owner, fn, amount }`: find its session, build your action, simulate, sign, send. |
+| `funding()` | What `openTx` would put in, and what would be short. Show it before they sign. |
+| `act()` | A session key's whole turn, from `{ signer, owner, fn, amount, requestId }`: find its session, build your action, simulate, sign, send. |
 | `call()` | The same action, added to a transaction you are building yourself. |
 | `sessions()` | Every session a wallet has with your app, each `on`, `paused`, `expired` or `revoked`. |
 | `session()` | The live session between one wallet and one key, or `null`. |
@@ -162,9 +163,9 @@ await app.act({
 
 - **One master secret, many users.** `deriveSessionKey(master, userId)` gives each user their own key, so a bot with a thousand users guards one secret and keeps no key table.
 - **The owner.** `act()` always takes it. Anyone can open a session naming any key, so a lookup by key can turn ambiguous later. Store the owner at approval; `ownerOf()` finds it once.
-- **Retries.** With a `requestId`, `act()` records the action before it signs, and a retry returns the first digest. Pass a durable store in a bot: `defineApp(config, { store: fileStore('./.sessions') })`, with `fileStore` from `@yosuku/sessions/node`.
+- **Retries.** Every `act()` takes a `requestId` (an order id, a message id). The signed transaction is recorded before it is sent, and a retry returns the first digest; if the first attempt was cut off, the retry looks it up on chain and, if it is not there, sends the same signed transaction again (Sui runs it once). The id covers the function, the amount and your extra arguments. Pass a durable store in a bot: `defineApp(config, { store: fileStore('./.sessions') })`, with `fileStore` from `@yosuku/sessions/node`.
 - **Gas.** The session key pays its own gas, so send it a little SUI. It holds none of the owner's money.
-- **Address balance.** Allowances spend a wallet's address balance, not its coin objects. `openTx` moves only what the session can ever spend there (its lifetime cap, less what is already in it), in the same signature. For SUI it takes that from the gas coin and leaves 0.1 SUI for gas.
+- **Address balance.** Allowances spend a wallet's address balance, not its coin objects. `openTx` moves only what the session can ever spend there (its lifetime cap, less what is already in it), in the same signature. For SUI it takes that from the gas coin and leaves 0.1 SUI for gas. If the wallet holds less, `openTx` refuses; pass `ifShort: 'fund-part'` to open it with what is there.
 
 ## What a session guarantees
 

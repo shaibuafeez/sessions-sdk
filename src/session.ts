@@ -174,13 +174,39 @@ export class Session {
     const owner = await this.need();
     const key = `bet/${await sha(`${owner}:${this.address}:${requestId}`)}`;
     const print = await sha(JSON.stringify([side, cap.toString(), round]));
-    const seen = (p: any): BetReceipt => {
+    // What the receipt needs from the quote, kept with the pending record so a retry can finish it.
+    type Terms = Pick<Quote, 'side' | 'marketId' | 'queueId' | 'strikeUsd' | 'closesAt' | 'payoutIfWinUsdc' | 'minPayoutIfWinUsdc'> & { sessionId: string };
+    const finish = async (digest: string, events: { eventType: string; bcs: Uint8Array }[] | undefined, t: Terms): Promise<BetReceipt> => {
+      const ev = events?.find((x) => x.eventType === `${SESSION_TYPE_PACKAGE}::prediction_agent::BetQueued`);
+      if (!ev) throw new Error(`Transaction ${digest} confirmed but its receipt could not be read. Do not send it again.`);
+      const r = bcs.struct('BetQueued', { plan: bcs.Address, owner: bcs.Address, wrapper: bcs.Address, market: bcs.Address, record: bcs.u64(), total_debit: bcs.u64(), budget: bcs.u64(), order_fee: bcs.u64(), application_fee: bcs.u64(), min_quantity: bcs.u64() }).parse(ev.bcs);
+      const receipt: BetReceipt = {
+        state: 'queued', digest, side: t.side, marketId: t.marketId, queueId: t.queueId, record: String(r.record), sessionId: t.sessionId,
+        totalUsd: Number(r.total_debit) / 1e6, paysUsd: t.payoutIfWinUsdc, minPaysUsd: t.minPayoutIfWinUsdc, strikeUsd: t.strikeUsd, closesAt: t.closesAt,
+        say: `Queued for at most ${money(BigInt(r.total_debit))}, fees included. ${payoutWords(t)} This is not a fill or a win yet; the venue fills it or refunds it.`,
+      };
+      await this.store.put(key, { state: 'confirmed', print, receipt });
+      const pending = (await this.store.get<Pending[]>(`pending/${this.address}`)) ?? [];
+      await this.store.put(`pending/${this.address}`, [...pending, { plan: t.sessionId, queue: t.queueId, record: String(r.record), closesAtMs: Date.parse(t.closesAt) }].slice(-200)).catch(() => {});
+      return receipt;
+    };
+    /** A request already recorded. Confirmed: its receipt. Cut off: look its digest up on chain. Landed: finish the
+     *  receipt. Failed: forget it (null; nothing was spent, so a fresh bet may go). Not there yet: refuse. */
+    const settle = async (p: any): Promise<BetReceipt | null> => {
       if (!p) throw new Error('This request is already recorded, but its record could not be read. Check the chain before retrying.');
       if (p.print && p.print !== print) throw new Error('This requestId belongs to a different bet. No new bet was placed.');
       if (p.receipt) return p.receipt;
-      throw new Error(`This request is already pending or uncertain${p.digest ? ` (${p.digest})` : ''}. Check it on chain; do not send a new request for the same bet.`);
+      if (typeof p.digest === 'string' && p.terms) {
+        let r: Awaited<ReturnType<typeof this.net.client.getTransaction<{ effects: true; events: true }>>> | null = null;
+        try { r = await this.net.client.getTransaction({ digest: p.digest, include: { effects: true, events: true } }); }
+        catch (e: any) { if (!(e?.reason === 'notFound' || /not ?found/i.test(String(e?.message ?? e)))) throw new Error(`Could not ask Sui about this request (${p.digest}). Nothing was sent; try again.`); }
+        if (r?.$kind === 'Transaction' && r.Transaction.effects?.status.success === true) return finish(p.digest, r.Transaction.events, p.terms);
+        if (r?.$kind === 'FailedTransaction' || r?.Transaction?.effects?.status.success === false) { await this.store.delete(key); return null; }
+        if (r) throw new Error(`Sui found this bet (${p.digest}) but not its result. Nothing was sent; try again.`);
+      }
+      throw new Error(`This request is already pending or uncertain${p.digest ? ` (${p.digest})` : ''} and is not on chain yet. Check it on chain; do not send a new request for the same bet.`);
     };
-    if (!dryRun) { const p = await this.store.get<any>(key); if (p) return seen(p); }
+    if (!dryRun) { const p = await this.store.get<any>(key); if (p) { const r = await settle(p); if (r) return r; } }
 
     const s = await this.status();
     if (!s || s.state !== 'on' || !s.allowance) throw new Error(`This session is ${s?.state ?? 'not approved'}. The person approves or resumes it in their wallet.`);
@@ -238,24 +264,18 @@ export class Session {
 
     // Write the intent down before sending, so a timeout or a second process can never send it twice.
     const digestBefore = await Transaction.from(bytes).getDigest();
-    if (!await this.store.create(key, { state: 'pending', digest: digestBefore, print })) return seen(await this.store.get(key));
+    const terms: Terms = { side, marketId: q.marketId, queueId: q.queueId, strikeUsd: q.strikeUsd, closesAt: q.closesAt, payoutIfWinUsdc: q.payoutIfWinUsdc, minPayoutIfWinUsdc: q.minPayoutIfWinUsdc, sessionId: s.id };
+    if (!await this.store.create(key, { state: 'pending', digest: digestBefore, print, terms })) {
+      const r = await settle(await this.store.get(key));
+      if (!r) throw new Error('An earlier attempt of this bet failed on chain; nothing was spent. Try again.');
+      return r;
+    }
     let digest: string;
     try { digest = await sponsorSubmit(this.net, bytes, this.signer); }
     catch (e) { if (e instanceof Refused) await this.store.delete(key); throw e; }
     const res = await this.net.client.waitForTransaction({ digest, timeout: 60_000, include: { effects: true, events: true } });
-    if (res.$kind !== 'Transaction' || res.Transaction.effects?.status.success !== true) throw new Error(`The transaction did not confirm (${digest}). Check the chain before retrying.`);
-    const ev = res.Transaction.events?.find((x) => x.eventType === `${SESSION_TYPE_PACKAGE}::prediction_agent::BetQueued`);
-    if (!ev) throw new Error(`Transaction ${digest} confirmed but its receipt could not be read. Do not send it again.`);
-    const r = bcs.struct('BetQueued', { plan: bcs.Address, owner: bcs.Address, wrapper: bcs.Address, market: bcs.Address, record: bcs.u64(), total_debit: bcs.u64(), budget: bcs.u64(), order_fee: bcs.u64(), application_fee: bcs.u64(), min_quantity: bcs.u64() }).parse(ev.bcs);
-    const receipt: BetReceipt = {
-      state: 'queued', digest, side, marketId: q.marketId, queueId: q.queueId, record: String(r.record), sessionId: s.id,
-      totalUsd: Number(r.total_debit) / 1e6, paysUsd: q.payoutIfWinUsdc, minPaysUsd: q.minPayoutIfWinUsdc, strikeUsd: q.strikeUsd, closesAt: q.closesAt,
-      say: `Queued for at most ${money(BigInt(r.total_debit))}, fees included. ${payoutWords(q)} This is not a fill or a win yet; the venue fills it or refunds it.`,
-    };
-    await this.store.put(key, { state: 'confirmed', print, receipt });
-    const pending = (await this.store.get<Pending[]>(`pending/${this.address}`)) ?? [];
-    await this.store.put(`pending/${this.address}`, [...pending, { plan: s.id, queue: q.queueId, record: String(r.record), closesAtMs: Date.parse(q.closesAt) }].slice(-200)).catch(() => {});
-    return receipt;
+    if (res.$kind !== 'Transaction' || res.Transaction.effects?.status.success !== true) throw new Error(`The transaction did not confirm (${digest}). Retry with the same requestId: it looks it up on chain first.`);
+    return finish(digest, res.Transaction.events, terms);
   }
 
   /** Send home whatever the session's account holds (winnings, refunds) and settle the 1% reserve of finished bets.

@@ -136,27 +136,96 @@ test('your own app: config is checked and owner controls build offline', async (
   assert.equal((await deriveSessionKey(m, 'u1')).toSuiAddress(), (await deriveSessionKey(m, 'u1')).toSuiAddress());
 });
 
-test('act needs the owner and a well-formed request id; a recorded request id never acts twice', async () => {
+test('act needs the owner and a request id; a recorded request id never acts twice', async () => {
   const { defineApp, newSessionKey } = await import('../dist/index.js');
-  const { normalizeSuiAddress } = await import('@mysten/sui/utils');
+  const { normalizeSuiAddress, toBase64 } = await import('@mysten/sui/utils');
   const P = '0x' + '1'.repeat(64), R = '0x' + '2'.repeat(64);
   const store = memoryStore();
-  const app = defineApp({ package: P, module: 'subscription', coinType: '0x2::sui::SUI', sessions: { package: P, registry: R } }, { grpcUrl: 'http://127.0.0.1:9', graphqlUrl: 'http://127.0.0.1:9/none', store });
+  // A stand-in chain: each test line sets what a digest lookup and a send return, and counts the sends.
+  let onLookup = () => { throw Object.assign(new Error('Transaction x not found'), { reason: 'notFound' }); };
+  let onSend = () => ({ $kind: 'Transaction', Transaction: { digest: 'SENT', effects: { status: { success: true } } } });
+  const sent = [];
+  const client = {
+    getTransaction: async ({ digest }) => onLookup(digest),
+    executeTransaction: async (o) => { sent.push(o); return onSend(o); },
+    waitForTransaction: async () => ({}),
+    simulateTransaction: async () => { throw new Error('reached a fresh build'); },
+  };
+  const app = defineApp({ package: P, module: 'subscription', coinType: '0x2::sui::SUI', sessions: { package: P, registry: R } }, { client, store });
   const { key } = newSessionKey();
-  await assert.rejects(app.act({ signer: key, fn: 'charge', amount: 1n }), /Pass owner/);
-  await assert.rejects(app.act({ signer: key, owner: 'nope', fn: 'charge', amount: 1n }), /Pass owner/);
-  await assert.rejects(app.act({ signer: key, owner: B, fn: 'charge', amount: 1n, requestId: 'short' }), /requestId/);
+  await assert.rejects(app.act({ signer: key, fn: 'charge', amount: 1n, requestId: 'charge-0001' }), /Pass owner/);
+  await assert.rejects(app.act({ signer: key, owner: 'nope', fn: 'charge', amount: 1n, requestId: 'charge-0001' }), /Pass owner/);
+  await assert.rejects(app.act({ signer: key, owner: B, fn: 'charge', amount: 1n }), /Pass a requestId/);
+  await assert.rejects(app.act({ signer: key, owner: B, fn: 'charge', amount: 1n, requestId: 'short' }), /Pass a requestId/);
   const sha = async (s) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)))].map((x) => x.toString(16).padStart(2, '0')).join('');
   const type = `${normalizeSuiAddress(P)}::subscription::Subscription`;
   const id = 'charge-0001';
   const k = `act/${await sha(`${type}:${normalizeSuiAddress(B)}:${key.toSuiAddress()}:${id}`)}`;
-  const print = await sha(JSON.stringify(['charge', '5']));
+  const print = await sha(JSON.stringify(['charge', '5']));   // the 0.2.0 fingerprint: old records still match
+  const order = { signer: key, owner: B, fn: 'charge', amount: 5n, requestId: id };
+
+  // Confirmed: the recorded digest comes back and nothing is sent.
   await store.put(k, { state: 'confirmed', digest: 'D1', print });
-  // Same request: the recorded digest comes back and nothing is sent (the endpoints here do not exist).
-  assert.equal(await app.act({ signer: key, owner: B, fn: 'charge', amount: 5n, requestId: id }), 'D1');
-  await assert.rejects(app.act({ signer: key, owner: B, fn: 'charge', amount: 6n, requestId: id }), /different action/);
+  assert.equal(await app.act(order), 'D1');
+  await assert.rejects(app.act({ ...order, amount: 6n }), /different action/);
+  assert.equal(sent.length, 0);
+
+  // Extra arguments are part of the action: the same id with other extras is refused, the same extras match.
+  const { fingerprint } = await import('../dist/app.js');
+  const toA = (tx) => [tx.pure.address(A)], toC = (tx) => [tx.pure.address(C)], objA = (tx) => [tx.object(A), tx.pure.u64(9n)];
+  assert.equal(await fingerprint('charge', 5n), print);
+  assert.equal(await fingerprint('charge', 5n, toA), await fingerprint('charge', 5n, toA));
+  const prints = new Set(await Promise.all([undefined, toA, toC, objA].map((x) => fingerprint('charge', 5n, x))));
+  assert.equal(prints.size, 4);
+  await store.put(k, { state: 'confirmed', digest: 'DA', print: await fingerprint('charge', 5n, toA) });
+  assert.equal(await app.act({ ...order, extra: toA }), 'DA');
+  await assert.rejects(app.act({ ...order, extra: toC }), /different action/);
+  await assert.rejects(app.act(order), /different action/);
+  await store.delete(k);
+  await assert.rejects(app.act({ ...order, extra: toA }), /fresh build/);   // no record: it goes on to build
+
+  // Cut off, and it landed: the lookup finds it and the record turns confirmed.
   await store.put(k, { state: 'pending', digest: 'D2', print });
-  await assert.rejects(app.act({ signer: key, owner: B, fn: 'charge', amount: 5n, requestId: id }), /pending or uncertain \(D2\)/);
+  onLookup = () => ({ $kind: 'Transaction', Transaction: { effects: { status: { success: true } } } });
+  assert.equal(await app.act(order), 'D2');
+  assert.equal((await store.get(k)).state, 'confirmed');
+  assert.equal(sent.length, 0);
+
+  // Cut off, and it failed on chain: nothing was spent, so the record goes and a fresh action is built.
+  await store.put(k, { state: 'pending', digest: 'D3', print });
+  onLookup = () => ({ $kind: 'FailedTransaction', FailedTransaction: { effects: { status: { success: false } } } });
+  await assert.rejects(app.act(order), /fresh build/);
+  assert.equal(await store.get(k), undefined);
+
+  // Cut off before it reached Sui: the same signed bytes go again, and nothing new is signed.
+  const bytes = toBase64(new Uint8Array([7, 7, 7]));
+  onLookup = () => { throw Object.assign(new Error('Transaction D4 not found'), { reason: 'notFound' }); };
+  await store.put(k, { state: 'pending', digest: 'D4', print, bytes, signature: 'SIG' });
+  assert.equal(await app.act(order), 'SENT');
+  assert.equal(sent.length, 1);
+  assert.equal(toBase64(sent[0].transaction), bytes);
+  assert.deepEqual(sent[0].signatures, ['SIG']);
+  assert.equal((await store.get(k)).state, 'confirmed');
+
+  // Its inputs moved on, so Sui will not take it again: the record stays and the error says what to check.
+  await store.put(k, { state: 'pending', digest: 'D5', print, bytes, signature: 'SIG' });
+  onSend = () => { throw new Error('Object version unavailable for consumption'); };
+  await assert.rejects(app.act(order), /D5\) is not on chain, and Sui would not take its signed copy again/);
+  assert.equal((await store.get(k)).state, 'pending');
+
+  // A 0.2.0 record has no signed copy: it says so rather than guessing.
+  await store.put(k, { state: 'pending', digest: 'D6', print });
+  await assert.rejects(app.act(order), /pending \(D6\) and not on chain, and its record holds no signed copy/);
+
+  // Found without a result: never read as a failure.
+  onLookup = () => ({ $kind: 'Transaction', Transaction: {} });
+  await assert.rejects(app.act(order), /found this request \(D6\) but not its result/);
+  assert.equal((await store.get(k)).state, 'pending');
+
+  // The node is down: unknown is not missing, so nothing is sent.
+  onLookup = () => { throw new Error('connect ECONNREFUSED'); };
+  await assert.rejects(app.act(order), /Could not ask Sui/);
+  assert.equal(sent.length, 2);
 });
 
 test('openTx checks its numbers and moves only what the session can spend', async () => {
@@ -188,8 +257,56 @@ test('openTx checks its numbers and moves only what the session can spend', asyn
   const sui = await make('0x2::sui::SUI', wallet(0, 10_000_000_000)).openTx(base);
   assert.deepEqual(kinds(sui).slice(0, 2), ['SplitCoins', 'coin::send_funds']);
   assert.equal(sui.getData().commands[0].SplitCoins.coin.$kind, 'GasCoin');
-  // SUI that would leave nothing for gas: nothing moves, and the session opens unfunded.
-  assert.deepEqual(kinds(await make('0x2::sui::SUI', wallet(0, 50_000_000)).openTx(base)).slice(0, 1), ['allowance::periodic_rate_limit']);
+  // Short: it refuses by default, and says the numbers. SUI keeps 0.1 SUI for gas.
+  await assert.rejects(make('0x2::sui::SUI', wallet(0, 50_000_000)).openTx(base), /up to 2000, but the wallet can put in 0, keeping 0.1 SUI for gas/);
+  await assert.rejects(make(USDC, wallet(200, 300, [[A, 300]])).openTx(base), /up to 2000, but the wallet can put in 500/);
+  await assert.rejects(make(USDC, wallet(0, 0)).openTx({ ...base, ifShort: 'maybe' }), /ifShort/);
+  assert.deepEqual(await make(USDC, wallet(200, 300, [[A, 300]])).funding(base), { cap: 2000n, inAddressBalance: 200n, moving: 300n, short: 1500n });
+  assert.deepEqual(await make(USDC, wallet(5000, 0)).funding(base), { cap: 2000n, inAddressBalance: 5000n, moving: 0n, short: 0n });
+  assert.deepEqual(await make('0x2::sui::SUI', wallet(0, 600_000_000)).funding({ ...base, perWindow: 1_000_000_000n }), { cap: 1_000_000_000n, inAddressBalance: 0n, moving: 500_000_000n, short: 500_000_000n });
+  // Asked for: it opens with what is there. Whole coins go in without a split.
+  const part = await make(USDC, wallet(200, 300, [[A, 300]])).openTx({ ...base, ifShort: 'fund-part' });
+  assert.deepEqual(kinds(part).slice(0, 2), ['coin::send_funds', 'allowance::periodic_rate_limit']);
+  assert.deepEqual(kinds(await make('0x2::sui::SUI', wallet(0, 50_000_000)).openTx({ ...base, ifShort: 'fund-part' })).slice(0, 1), ['allowance::periodic_rate_limit']);
+  // Chosen coins (coinIds) skip the check: the app decided.
+  assert.equal(kinds(await make(USDC, wallet(0, 0)).openTx({ ...base, coinIds: [] }))[0], 'allowance::periodic_rate_limit');
+});
+
+test('a bet cut off after sending is finished from the chain', async () => {
+  const { bcs } = await import('@mysten/sui/bcs');
+  const { SESSION_TYPE_PACKAGE } = await import('../dist/constants.js');
+  const store = memoryStore();
+  let onLookup = () => { throw Object.assign(new Error('Transaction x not found'), { reason: 'notFound' }); };
+  const client = { getTransaction: async ({ digest }) => onLookup(digest) };
+  const { session } = Session.create({ client, store });
+  session.setOwner(B);
+  const sha = async (s) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)))].map((x) => x.toString(16).padStart(2, '0')).join('');
+  const id = 'bet-00000001';
+  const k = `bet/${await sha(`${B}:${session.address}:${id}`)}`;
+  const print = await sha(JSON.stringify(['up', '3000000', '1m']));
+  const closesAt = new Date(Date.now() + 60_000).toISOString();
+  const terms = { side: 'up', marketId: A, queueId: C, strikeUsd: 90_000, closesAt, payoutIfWinUsdc: 5.6, minPayoutIfWinUsdc: 4.48, sessionId: B };
+  const queued = bcs.struct('BetQueued', { plan: bcs.Address, owner: bcs.Address, wrapper: bcs.Address, market: bcs.Address, record: bcs.u64(), total_debit: bcs.u64(), budget: bcs.u64(), order_fee: bcs.u64(), application_fee: bcs.u64(), min_quantity: bcs.u64() })
+    .serialize({ plan: B, owner: B, wrapper: A, market: A, record: 42n, total_debit: 2_999_400n, budget: 2_940_000n, order_fee: 30_000n, application_fee: 0n, min_quantity: 0n }).toBytes();
+  const bet = { side: 'up', usd: 3, requestId: id };
+
+  // Not there yet: refused, nothing guessed.
+  await store.put(k, { state: 'pending', digest: 'B1', print, terms });
+  await assert.rejects(session.bet(bet), /pending or uncertain \(B1\) and is not on chain yet/);
+  // It landed: the receipt is rebuilt from its event and the bet joins the list sweep() settles.
+  onLookup = () => ({ $kind: 'Transaction', Transaction: { effects: { status: { success: true } }, events: [{ eventType: `${SESSION_TYPE_PACKAGE}::prediction_agent::BetQueued`, bcs: queued }] } });
+  const r = await session.bet(bet);
+  assert.equal(r.digest, 'B1'); assert.equal(r.record, '42'); assert.equal(r.totalUsd, 2.9994); assert.equal(r.state, 'queued');
+  assert.deepEqual((await store.get(k)).receipt, r);
+  assert.equal((await store.get(`pending/${session.address}`)).length, 1);
+  // Failed on chain: the record goes (a fresh bet would be priced next).
+  await store.put(k, { state: 'pending', digest: 'B2', print, terms });
+  onLookup = () => ({ $kind: 'FailedTransaction', FailedTransaction: { effects: { status: { success: false } } } });
+  await assert.rejects(session.bet(bet));
+  assert.equal(await store.get(k), undefined);
+  // A record written before 0.3.0 (no terms) is never guessed at.
+  await store.put(k, { state: 'pending', digest: 'B3', print });
+  await assert.rejects(session.bet(bet), /pending or uncertain \(B3\)/);
 });
 
 test('the gas station dry run carries no signature', async () => {
