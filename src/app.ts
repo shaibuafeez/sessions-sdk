@@ -52,26 +52,30 @@ export interface OpenOptions {
   label?: string;
   /** Your open function's own arguments, between maxSpend and the clock. */
   extra?: (tx: Transaction) => TransactionArgument[];
+  /** How much the owner's address balance should hold when the session opens. Allowances spend only from there, so
+   *  this is what the session can spend until the owner adds more (`topUpTx`). 'window' (the default): one window's
+   *  worth, perWindow. 'lifetime': all it can ever spend. Or an exact amount. */
+  fund?: 'window' | 'lifetime' | bigint;
   /** Exactly which of the owner's coin objects to move into their address balance (allowances spend the address
-   *  balance, not coin objects). Default: only what the session can ever spend, its lifetime cap, less what the
-   *  address balance already holds. For SUI the default takes it from the gas coin and keeps 0.1 SUI for gas.
-   *  Pass [] to move nothing. */
+   *  balance, not coin objects). Default: what `fund` asks for, less what the address balance already holds. For SUI
+   *  the default takes it from the gas coin and keeps 0.1 SUI for gas. Pass [] to move nothing. */
   coinIds?: string[];
-  /** When the wallet cannot put in all the session can ever spend (its lifetime cap). 'refuse' (the default) throws
-   *  before anything is built, so a session never promises more than is there. 'fund-part' opens it with what the
-   *  wallet has; its spends stop when the address balance runs out. `funding()` tells you the numbers first. */
+  /** When the wallet cannot put in what `fund` asks for. 'refuse' (the default) throws before anything is built.
+   *  'fund-part' opens it with what the wallet has. `funding()` tells you the numbers first. */
   ifShort?: 'refuse' | 'fund-part';
 }
 
-/** What `openTx` would put in, in the coin's smallest unit. */
+/** What `openTx` (or `topUpTx`) would put in, in the coin's smallest unit. */
 export interface Funding {
+  /** What the owner's address balance should hold: one window's worth by default (`fund`). */
+  target: bigint;
   /** Most the session can ever spend. */
-  cap: bigint;
+  lifetimeCap: bigint;
   /** Already in the owner's address balance, where allowances spend from. */
   inAddressBalance: bigint;
-  /** What openTx moves in from the owner's coins (for SUI, the gas coin less 0.1 SUI kept for gas). */
+  /** What it moves in from the owner's coins (for SUI, the gas coin less 0.1 SUI kept for gas). */
   moving: bigint;
-  /** What the session could spend that is not there. 0 when fully funded. */
+  /** What would still be missing from the target. 0 when fully funded. */
   short: bigint;
 }
 
@@ -91,6 +95,9 @@ export interface App {
   openTx(o: OpenOptions): Promise<Transaction>;
   /** What openTx would put in for these options, and what would be short. Show it to the owner before they sign. */
   funding(o: OpenOptions): Promise<Funding>;
+  /** Owner-signed: bring their address balance up to `upTo` from their coins, so a session can spend in later
+   *  windows. Refuses when it already holds that much, and when the wallet holds less unless ifShort: 'fund-part'. */
+  topUpTx(o: { owner: string; upTo: bigint; ifShort?: 'refuse' | 'fund-part' }): Promise<Transaction>;
   /** A wallet's sessions with this app, newest first. Pass `agent` for one key's. */
   sessions(owner: string, agent?: string): Promise<AppSession[]>;
   /** The live session between this owner and this key, or null. */
@@ -110,7 +117,9 @@ export interface App {
    *  this action (an order id, a message id): reuse it on a retry. The signed transaction is recorded before it is
    *  sent, so the action can never run twice (use a durable `store`). A retry of a request whose first attempt was
    *  cut off looks it up on chain, and sends the same signed bytes again if it is not there (Sui runs one
-   *  transaction once). Returns the digest. */
+   *  transaction once). Signed requests expire after the next epoch (a day or two on mainnet): a retry after that
+   *  gets a final answer, never a late charge. `extra` is called more than once and must build the same arguments
+   *  every time (no clock or random values). Returns the digest. */
   act(o: { signer: Signer; owner: string; fn: string; amount: bigint; extra?: (tx: Transaction) => TransactionArgument[]; requestId: string }): Promise<string>;
   /** Owner-signed. `revoke` ends the session for good; the rest can be undone. */
   manageTx(s: AppSession, action: 'pause' | 'resume' | 'revoke' | { maxSpend: bigint }): Transaction;
@@ -133,11 +142,16 @@ const SUI_GAS_KEPT = 100_000_000n;
  *  transaction. Without extras it is the fingerprint 0.2.0 used, so records written then still match. */
 export async function fingerprint(fn: string, amount: bigint, extra?: (tx: Transaction) => TransactionArgument[]): Promise<string> {
   if (!extra) return sha(JSON.stringify([fn, amount.toString()]));
-  const t = new Transaction();
-  // A stand-in call resolves every kind of argument (inputs, results, coin intents) into the transaction's data.
-  t.moveCall({ target: '0x0::fingerprint::of', arguments: extra(t) });
-  const { inputs, commands } = t.getData();
-  return sha(JSON.stringify([fn, amount.toString(), inputs, commands], (_k, v) => (typeof v === 'bigint' ? v.toString() : v)));
+  const once = () => {
+    const t = new Transaction();
+    // A stand-in call resolves every kind of argument (inputs, results, coin intents) into the transaction's data.
+    t.moveCall({ target: '0x0::fingerprint::of', arguments: extra(t) });
+    const { inputs, commands } = t.getData();
+    return JSON.stringify([fn, amount.toString(), inputs, commands], (_k, v) => (typeof v === 'bigint' ? v.toString() : v));
+  };
+  const first = once();
+  if (once() !== first) throw new Error('extra built different arguments on a second call. It must build the same ones every time (no clock or random values), or a retry could not match the first try. Nothing was sent.');
+  return sha(first);
 }
 
 export function defineApp(config: AppConfig, options: AppOptions = {}): App {
@@ -161,11 +175,11 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
 
   /** Plan to move into the owner's address balance only what the session can ever spend, less what is already
    *  there. The rest of their coins stay as they are. */
-  async function plan(owner: string, cap: bigint): Promise<Funding & { coins: string[] | 'gas'; whole: boolean }> {
+  async function plan(owner: string, target: bigint, lifetimeCap: bigint): Promise<Funding & { coins: string[] | 'gas'; whole: boolean }> {
     const { balance } = await net.client.getBalance({ owner, coinType });
     const inAddressBalance = BigInt(balance.addressBalance ?? 0);
-    const need = cap - inAddressBalance;
-    const done = (moving: bigint, coins: string[] | 'gas', whole = false) => ({ cap, inAddressBalance, moving, short: need > moving ? need - moving : 0n, coins, whole });
+    const need = target - inAddressBalance;
+    const done = (moving: bigint, coins: string[] | 'gas', whole = false) => ({ target, lifetimeCap, inAddressBalance, moving, short: need > moving ? need - moving : 0n, coins, whole });
     if (need <= 0n) return done(0n, []);
     if (sameType(coinType, '0x2::sui::SUI')) {
       // SUI coins also pay this transaction's gas: take the amount from the gas coin and leave enough for gas.
@@ -199,33 +213,52 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
     const windows = BigInt(Math.max(1, Math.ceil((o.days * 86_400_000) / windowMs)));
     const lifetimeCap = o.lifetimeCap ?? o.perWindow * windows;
     if (lifetimeCap < o.maxSpend) throw new Error('lifetimeCap must be at least maxSpend.');
-    if (o.ifShort !== undefined && o.ifShort !== 'refuse' && o.ifShort !== 'fund-part') throw new Error("ifShort is 'refuse' or 'fund-part'.");
-    return { windowMs, lifetimeCap };
+    checkIfShort(o.ifShort);
+    const fund = o.fund ?? 'window';
+    const target = fund === 'window' ? (o.perWindow < lifetimeCap ? o.perWindow : lifetimeCap) : fund === 'lifetime' ? lifetimeCap : fund;
+    if (typeof target !== 'bigint' || target <= 0n || target > lifetimeCap) throw new Error("fund is 'window', 'lifetime', or an amount above 0 and at most the lifetime cap.");
+    return { windowMs, lifetimeCap, target };
+  }
+  function checkIfShort(v: unknown) {
+    if (v !== undefined && v !== 'refuse' && v !== 'fund-part') throw new Error("ifShort is 'refuse' or 'fund-part'.");
+  }
+  /** Add the moves a plan needs, or refuse when it is short and the app did not ask for part. */
+  function putIn(tx: Transaction, owner: string, f: Awaited<ReturnType<typeof plan>>, ifShort: 'refuse' | 'fund-part' | undefined) {
+    if (f.short > 0n && (ifShort ?? 'refuse') === 'refuse') {
+      const kept = f.coins === 'gas' ? ', keeping 0.1 SUI for gas' : '';
+      throw new Error(`This needs ${f.target} in the address balance, but the wallet can put in ${f.inAddressBalance + f.moving}${kept} (smallest units). Add funds, ask for less (fund, perWindow), or pass ifShort: 'fund-part' to go ahead with what is there. Nothing was built.`);
+    }
+    if (f.moving > 0n && f.coins === 'gas') {
+      const [part] = tx.splitCoins(tx.gas, [f.moving]);
+      tx.moveCall({ target: '0x2::coin::send_funds', typeArguments: [coinType], arguments: [part, tx.pure.address(owner)] });
+    } else if (f.moving > 0n && f.coins !== 'gas') {
+      coinsToAddressBalance(tx, owner, coinType, f.coins, f.whole ? undefined : f.moving);
+    }
   }
 
   async function funding(o: OpenOptions): Promise<Funding> {
-    const { lifetimeCap } = limits(o);
-    const { cap, inAddressBalance, moving, short } = await plan(o.owner, lifetimeCap);
-    return { cap, inAddressBalance, moving, short };
+    const { lifetimeCap, target } = limits(o);
+    const { inAddressBalance, moving, short } = await plan(o.owner, target, lifetimeCap);
+    return { target, lifetimeCap, inAddressBalance, moving, short };
+  }
+
+  async function topUpTx(o: { owner: string; upTo: bigint; ifShort?: 'refuse' | 'fund-part' }): Promise<Transaction> {
+    if (!isValidSuiAddress(o.owner)) throw new Error('Use a complete Sui address.');
+    if (typeof o.upTo !== 'bigint' || o.upTo <= 0n) throw new Error('upTo is an amount above 0, in the coin\'s smallest unit.');
+    checkIfShort(o.ifShort);
+    const f = await plan(o.owner, o.upTo, o.upTo);
+    if (f.inAddressBalance >= o.upTo) throw new Error(`The address balance already holds ${f.inAddressBalance}. Nothing to sign.`);
+    if (f.moving === 0n) throw new Error('The wallet has none of this coin to put in. Nothing was built.');
+    const tx = new Transaction(); tx.setSender(o.owner);
+    putIn(tx, o.owner, f, o.ifShort);
+    return tx;
   }
 
   async function openTx(o: OpenOptions): Promise<Transaction> {
-    const { windowMs, lifetimeCap } = limits(o);
+    const { windowMs, lifetimeCap, target } = limits(o);
     const tx = new Transaction(); tx.setSender(o.owner);
     if (o.coinIds) coinsToAddressBalance(tx, o.owner, coinType, o.coinIds);
-    else {
-      const f = await plan(o.owner, lifetimeCap);
-      if (f.short > 0n && (o.ifShort ?? 'refuse') === 'refuse') {
-        const kept = f.coins === 'gas' ? ', keeping 0.1 SUI for gas' : '';
-        throw new Error(`This session could spend up to ${f.cap}, but the wallet can put in ${f.inAddressBalance + f.moving}${kept} (smallest units). Lower lifetimeCap, add funds, or pass ifShort: 'fund-part' to open it with what is there. Nothing was built.`);
-      }
-      if (f.moving > 0n && f.coins === 'gas') {
-        const [part] = tx.splitCoins(tx.gas, [f.moving]);
-        tx.moveCall({ target: '0x2::coin::send_funds', typeArguments: [coinType], arguments: [part, tx.pure.address(o.owner)] });
-      } else if (f.moving > 0n && f.coins !== 'gas') {
-        coinsToAddressBalance(tx, o.owner, coinType, f.coins, f.whole ? undefined : f.moving);
-      }
-    }
+    else putIn(tx, o.owner, await plan(o.owner, target, lifetimeCap), o.ifShort);
     const tag = (o.label ?? 'Session').replace(/[^A-Za-z0-9 ]/g, '').trim().slice(0, 40) || 'Session';
     const name = `${tag} | ${crypto.randomUUID()}`;
     const expiresMs = Date.now() + Math.round(o.days * 86_400_000);
@@ -326,17 +359,28 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
     await net.client.waitForTransaction({ digest: res.Transaction.digest, timeout: 60_000 }).catch(() => {});
     return res.Transaction.digest;
   };
+  const epochNow = async (): Promise<bigint> => {
+    try { return BigInt((await net.client.getCurrentSystemState()).systemState.epoch); }
+    catch { throw new Error('Could not read the current epoch from Sui. Nothing was sent; try again.'); }
+  };
+  const expired = (p: { digest: string; expires: string }) => new Error(`This request (${p.digest}) never reached Sui, and it was signed to run only until epoch ${p.expires}. It can no longer run, so nothing was spent by it. To do the action now, use a new requestId.`);
   /** A request that is already recorded. Confirmed: its digest. Cut off: look it up on chain; landed is confirmed,
-   *  failed is forgotten (null: nothing was spent, so it may be built again), and not there is sent again as the same
-   *  signed bytes. */
+   *  failed is forgotten (null: nothing was spent, so it may be built again), not there and still valid is sent again
+   *  as the same signed bytes, and not there after its expiry is closed for good with that answer. */
   const settle = async (p: any, rec: Rec): Promise<string | null> => {
     if (!p) throw new Error('This request is already recorded, but its record could not be read. Check the chain before retrying.');
     if (p.print !== rec.print) throw new Error('This requestId belongs to a different action. Nothing was sent.');
     if (typeof p.digest !== 'string') throw new Error('This request is already pending or uncertain. Check it on chain; do not send it again under a new id.');
     if (p.state === 'confirmed') return p.digest;
+    if (p.state === 'expired') throw expired(p);
     const seen = await lookup(p.digest);
     if (seen === 'done') { await store.put(rec.key, { state: 'confirmed', digest: p.digest, print: rec.print }); return p.digest; }
     if (seen === 'failed') { await store.delete(rec.key); return null; }
+    if (typeof p.expires === 'string' && await epochNow() > BigInt(p.expires)) {
+      // Past its last epoch and not on chain: it can never run. The id stays closed, so an old retry never charges late.
+      await store.put(rec.key, { state: 'expired', digest: p.digest, print: rec.print, expires: p.expires });
+      throw expired(p);
+    }
     if (typeof p.bytes === 'string' && typeof p.signature === 'string') {
       try { return await send(fromBase64(p.bytes), p.signature, rec); }
       catch (e) {
@@ -349,6 +393,9 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
   };
   const run = async (tx: Transaction, signer: Signer, rec?: Rec): Promise<string> => {
     tx.setSenderIfNotSet(signer.toSuiAddress());
+    // A recorded request is signed to expire after the next epoch, so its stored copy cannot run weeks later.
+    let expires: bigint | undefined;
+    if (rec) { expires = await epochNow() + 1n; tx.setExpiration({ Epoch: String(expires) }); }
     const bytes = await tx.build({ client: net.client });
     const sim = await net.client.simulateTransaction({ transaction: bytes, checksEnabled: true, include: { effects: true } });
     const done = sim.Transaction ?? sim.FailedTransaction;
@@ -358,7 +405,7 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
     // different one for the same request, and a retry can finish this one.
     if (rec) {
       const digest = await Transaction.from(bytes).getDigest();
-      if (!await store.create(rec.key, { state: 'pending', digest, print: rec.print, bytes: toBase64(bytes), signature })) {
+      if (!await store.create(rec.key, { state: 'pending', digest, print: rec.print, bytes: toBase64(bytes), signature, expires: String(expires) })) {
         const d = await settle(await store.get(rec.key), rec);
         if (d === null) throw new Error('An earlier attempt of this request failed on chain; nothing was spent. Try again.');
         return d;
@@ -369,7 +416,7 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
   const execute: App['execute'] = (tx, signer) => run(tx, signer);
 
   return {
-    config, net, openTx, funding, sessions, ownerOf, spendArgs, call, execute,
+    config, net, openTx, funding, topUpTx, sessions, ownerOf, spendArgs, call, execute,
     session: live,
     async act({ signer, owner, fn, amount, extra, requestId }) {
       if (typeof owner !== 'string' || !isValidSuiAddress(owner)) throw new Error('Pass owner: the wallet that approved this key. Store it at approval (ownerOf finds it once). A key never guesses its owner.');

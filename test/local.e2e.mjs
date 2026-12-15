@@ -51,22 +51,22 @@ const app = defineApp({ package: pkg, module: 'subscription', coinType: SUI, net
 const send = (tx, signer) => app.execute(tx, signer);
 const fails = async (p, why) => { await assert.rejects(p, why); };
 
-// 2. The owner approves once: at most 1 SUI a charge, 2 SUI a week, for one day, payable to the shop only. The same
-//    signature moves exactly what the session can ever spend (2 SUI) into their address balance, and no more.
+// 2. The owner approves once: at most 1 SUI a charge, 2 SUI a week, for two weeks, payable to the shop only. The same
+//    signature moves one week's 2 SUI into their address balance, not the 4 the session could spend in all.
 const ownerFunds = async () => BigInt((await client.getBalance({ owner: owner.toSuiAddress(), coinType: SUI })).balance.addressBalance);
-const plan = { owner: owner.toSuiAddress(), agent: biller.toSuiAddress(), maxSpend: ONE, perWindow: 2n * ONE, days: 1, label: 'Shop plan', extra: (tx) => [tx.pure.address(shop)] };
+const plan = { owner: owner.toSuiAddress(), agent: biller.toSuiAddress(), maxSpend: ONE, perWindow: 2n * ONE, days: 14, label: 'Shop plan', extra: (tx) => [tx.pure.address(shop)] };
 // A session worth more than the wallet holds is refused before anything is built.
 const huge = { ...plan, perWindow: 10n ** 9n * ONE };
 assert.ok((await app.funding(huge)).short > 0n);
-await assert.rejects(app.openTx(huge), /could spend up to .* but the wallet can put in/);
-assert.deepEqual(await app.funding(plan), { cap: 2n * ONE, inAddressBalance: 0n, moving: 2n * ONE, short: 0n });
+await assert.rejects(app.openTx(huge), /needs .* in the address balance, but the wallet can put in/);
+assert.deepEqual(await app.funding(plan), { target: 2n * ONE, lifetimeCap: 4n * ONE, inAddressBalance: 0n, moving: 2n * ONE, short: 0n });
 step('a session worth more than the wallet holds is refused before signing');
 await send(await app.openTx(plan), owner);
 let s = await app.session(owner.toSuiAddress(), biller.toSuiAddress());
 assert.ok(s && s.state === 'on' && s.maxSpend === ONE && s.allowance);
 assert.equal((await app.sessions(owner.toSuiAddress())).length, 1);
 assert.equal(await ownerFunds(), 2n * ONE);
-step('the owner approved once; exactly the 2 SUI the session can spend moved into their address balance');
+step('the owner approved once; one week\'s 2 SUI moved into their address balance, not all 4');
 
 const charge = (session, amount, { raw = false } = {}) => {
   const tx = new Transaction();
@@ -98,13 +98,15 @@ step('a retried request id charges once');
 // finds it is not on chain and sends the same signed bytes; a second retry finds it on chain. It charges once.
 const cut = { ...order, amount: ONE / 4n, requestId: 'shop-charge-0002' };
 const ctx = new Transaction(); ctx.setSender(biller.toSuiAddress());
+const cexpires = BigInt((await client.getCurrentSystemState()).systemState.epoch) + 1n;
+ctx.setExpiration({ Epoch: String(cexpires) });
 app.call(ctx, s, 'charge', cut.amount);
 const cbytes = await ctx.build({ client });
 const { signature: csig } = await biller.signTransaction(cbytes);
 const cdigest = await Transaction.from(cbytes).getDigest();
 const hex = (x) => createHash('sha256').update(x).digest('hex');
 const ckey = `act/${hex(`${normalizeSuiAddress(pkg)}::subscription::Subscription:${owner.toSuiAddress()}:${biller.toSuiAddress()}:${cut.requestId}`)}`;
-await store.put(ckey, { state: 'pending', digest: cdigest, print: await fingerprint('charge', cut.amount), bytes: toBase64(cbytes), signature: csig });
+await store.put(ckey, { state: 'pending', digest: cdigest, print: await fingerprint('charge', cut.amount), bytes: toBase64(cbytes), signature: csig, expires: String(cexpires) });
 assert.equal(await app.act(cut), cdigest);
 assert.equal(await app.act(cut), cdigest);
 assert.equal(await balance(shop), ONE / 2n + ONE / 4n);
@@ -124,6 +126,12 @@ assert.equal(await balance(shop), 2n * ONE);
 await fails(send(charge(s, 1n), biller), /allowance|rate|limit|reservation|abort/i);
 assert.equal(await ownerFunds(), fundsAtStart - 2n * ONE);
 step('the weekly limit holds to the last unit (2 SUI paid, then nothing)');
+
+// The week's money is spent. The owner adds the next week's with one signature of their own.
+assert.equal(await ownerFunds(), 0n);
+await send(await app.topUpTx({ owner: owner.toSuiAddress(), upTo: 2n * ONE }), owner);
+assert.equal(await ownerFunds(), 2n * ONE);
+step('the owner tops up the next week with one signature');
 
 // 5. The owner's controls.
 await fails(send((() => { const tx = app.manageTx(s, 'pause'); tx.setSender(biller.toSuiAddress()); return tx; })(), biller), /abort code: 1.*session::pause/s);

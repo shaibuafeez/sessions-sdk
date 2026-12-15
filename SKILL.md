@@ -149,6 +149,7 @@ const approval = await app.openTx({
 // Store `owner` with the key when they approve. From then on, the key's whole turn in one call.
 // It simulates first; a refusal signs nothing. requestId is required: name the action (an order id) and reuse it on a
 // retry. A retry of a cut-off attempt finds it on chain, or sends the same signed transaction again; never twice.
+// Signed requests expire after the next epoch. Any `extra` must build the same arguments every time (no clock, no random).
 const digest = await app.act({ signer: key, owner, fn: 'act', amount: 5_000_000n, requestId: 'order-0001' });
 
 // Reading and the owner's controls (owner-signed, in their wallet):
@@ -161,7 +162,7 @@ Things that trip people up:
 
 - **Amounts are in the coin's smallest unit.** USDC has 6 decimals: $5 is `5_000_000n`. SUI has 9.
 - **Gas.** The session key pays its own gas. Send its address a little SUI (0.1 SUI lasts a long time). It never holds the owner's money.
-- **Address balance.** Allowances spend the owner's address balance. `openTx` moves only what the session can ever spend there (its lifetime cap, less what is already in it), in the same signature; for SUI it takes that from the gas coin and leaves 0.1 SUI for gas. If the wallet holds less than the lifetime cap, `openTx` refuses; lower `lifetimeCap` or pass `ifShort: 'fund-part'`. Money they deposit later as coin objects needs the same move before a session can spend it.
+- **Address balance.** Allowances spend the owner's address balance. `openTx` puts one window's worth there (`perWindow`, less what is already in it), in the same signature; for SUI it takes that from the gas coin and leaves 0.1 SUI for gas. `fund: 'lifetime'` or an amount asks for more. If the wallet holds less, `openTx` refuses; ask for less or pass `ifShort: 'fund-part'`. For later windows the owner signs `app.topUpTx({ owner, upTo })`; money they deposit as coin objects needs that move before a session can spend it.
 - **Your own actions in a bigger transaction:** `app.call(tx, session, fn, amount, extra)` adds the action to a transaction you build yourself; then `app.execute(tx, key)`.
 - **The owner is yours to keep.** `act` always takes `owner`. Anyone can name any key in an approval (it only ever spends the namer's money), so a lookup by key can turn ambiguous at any time. Save the owner when they approve; `ownerOf(agent)` finds it once and refuses to guess between two.
 
@@ -193,7 +194,9 @@ Things that trip people up:
 | "Pass a requestId" | `act` was called without one. Name the action (an order id) and reuse it on a retry |
 | "This requestId belongs to a different action" | The id was used before for another function, amount or extra arguments. Nothing was sent |
 | "is not on chain, and Sui would not take its signed copy again" | An earlier try was cut off and can no longer run as signed (usually the key has sent other transactions since). Check its digest on chain before sending it under a new id |
-| "This session could spend up to ..., but the wallet can put in ..." | `openTx` found less than the lifetime cap. Lower `lifetimeCap`, add funds, or pass `ifShort: 'fund-part'` |
+| "This needs ... in the address balance, but the wallet can put in ..." | `openTx` or `topUpTx` found less than it asks for. Ask for less (`fund`, `perWindow`), add funds, or pass `ifShort: 'fund-part'` |
+| "never reached Sui, and it was signed to run only until epoch ..." | A cut-off request expired before it landed. Nothing was spent by it; the id stays closed. Use a new id to act now |
+| "extra built different arguments on a second call" | `extra` reads a clock or a random value. Build the same arguments every time |
 
 ## Hard rules for you
 

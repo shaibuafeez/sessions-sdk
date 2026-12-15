@@ -62,7 +62,7 @@ Most bots work by holding a private key: they make a wallet for you and keep its
   <img alt="Three steps. 1, they approve once: per charge $10, per week $25, for 30 days. 2, your key acts alone with one call, given the owner's address, and $5 is charged to the payee they chose. 3, Sui holds the line: an $8 charge over the weekly limit is refused, and after the owner revokes, the key can spend nothing more." src="https://raw.githubusercontent.com/shaibuafeez/sessions-sdk/61b48c7ed22f9b3cf60bd715d30f42f4214d0ea5/assets/how-light.png">
 </picture>
 
-1. **They approve once.** One signature in their wallet moves what the session can spend into their address balance, proposes a Sui allowance bound to your app type, and opens the session.
+1. **They approve once.** One signature in their wallet moves one window's spending into their address balance, proposes a Sui allowance bound to your app type, and opens the session.
 2. **Your key acts alone.** `app.act()` finds the live session, builds your module's call, simulates it with every check on, then signs and sends.
 3. **Sui holds the line.** The window, the lifetime cap and the end date are Sui's own allowance. The per-spend cap and the pause are this library, and hold because your module spends only through it. A refused spend fails on chain, and no money moves.
 
@@ -154,6 +154,7 @@ await app.act({
 | --- | --- |
 | `openTx()` | The owner's one signature: move what the session can spend into the address balance, propose the allowance, call your `open`. |
 | `funding()` | What `openTx` would put in, and what would be short. Show it before they sign. |
+| `topUpTx()` | The owner's signature to add more to their address balance, for later windows. |
 | `act()` | A session key's whole turn, from `{ signer, owner, fn, amount, requestId }`: find its session, build your action, simulate, sign, send. |
 | `call()` | The same action, added to a transaction you are building yourself. |
 | `sessions()` | Every session a wallet has with your app, each `on`, `paused`, `expired` or `revoked`. |
@@ -163,9 +164,9 @@ await app.act({
 
 - **One master secret, many users.** `deriveSessionKey(master, userId)` gives each user their own key, so a bot with a thousand users guards one secret and keeps no key table.
 - **The owner.** `act()` always takes it. Anyone can open a session naming any key, so a lookup by key can turn ambiguous later. Store the owner at approval; `ownerOf()` finds it once.
-- **Retries.** Every `act()` takes a `requestId` (an order id, a message id). The signed transaction is recorded before it is sent, and a retry returns the first digest; if the first attempt was cut off, the retry looks it up on chain and, if it is not there, sends the same signed transaction again (Sui runs it once). The id covers the function, the amount and your extra arguments. Pass a durable store in a bot: `defineApp(config, { store: fileStore('./.sessions') })`, with `fileStore` from `@yosuku/sessions/node`.
+- **Retries.** Every `act()` takes a `requestId` (an order id, a message id). The signed transaction is recorded before it is sent, and a retry returns the first digest; if the first attempt was cut off, the retry looks it up on chain and, if it is not there, sends the same signed transaction again (Sui runs it once). Signed requests expire after the next epoch, so a retry days later gets a final answer instead of a late charge. The id covers the function, the amount and your extra arguments, so `extra` must build the same arguments every time (no clock or random values). Pass a durable store in a bot: `defineApp(config, { store: fileStore('./.sessions') })`, with `fileStore` from `@yosuku/sessions/node`.
 - **Gas.** The session key pays its own gas, so send it a little SUI. It holds none of the owner's money.
-- **Address balance.** Allowances spend a wallet's address balance, not its coin objects. `openTx` moves only what the session can ever spend there (its lifetime cap, less what is already in it), in the same signature. For SUI it takes that from the gas coin and leaves 0.1 SUI for gas. If the wallet holds less, `openTx` refuses; pass `ifShort: 'fund-part'` to open it with what is there.
+- **Address balance.** Allowances spend a wallet's address balance, not its coin objects. `openTx` puts one window's worth there (`perWindow`, less what is already in it), in the same signature: a year of $10 a month needs $10 to start, not $120. `fund: 'lifetime'` or an amount asks for more, and `topUpTx()` adds more later. For SUI it takes that from the gas coin and leaves 0.1 SUI for gas. If the wallet holds less, `openTx` refuses; pass `ifShort: 'fund-part'` to open it with what is there.
 
 ## What a session guarantees
 

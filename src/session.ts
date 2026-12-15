@@ -190,12 +190,16 @@ export class Session {
       await this.store.put(`pending/${this.address}`, [...pending, { plan: t.sessionId, queue: t.queueId, record: String(r.record), closesAtMs: Date.parse(t.closesAt) }].slice(-200)).catch(() => {});
       return receipt;
     };
+    const closed = (p: { digest: string; terms: Terms }) => new Error(`This bet (${p.digest}) never reached Sui, and its round closed at ${new Date(p.terms.closesAt).toISOString().slice(11, 16)} UTC, so it can no longer be placed. Nothing was spent by it. To bet now, use a new requestId.`);
     /** A request already recorded. Confirmed: its receipt. Cut off: look its digest up on chain. Landed: finish the
-     *  receipt. Failed: forget it (null; nothing was spent, so a fresh bet may go). Not there yet: refuse. */
+     *  receipt. Failed: forget it (null; nothing was spent, so a fresh bet may go). Not there and its round still
+     *  open: refuse for now. Not there after the round closed: it can never be placed; the id is closed with that
+     *  answer, so a late retry never bets on a later round. */
     const settle = async (p: any): Promise<BetReceipt | null> => {
       if (!p) throw new Error('This request is already recorded, but its record could not be read. Check the chain before retrying.');
       if (p.print && p.print !== print) throw new Error('This requestId belongs to a different bet. No new bet was placed.');
       if (p.receipt) return p.receipt;
+      if (p.state === 'closed' && p.terms) throw closed(p);
       if (typeof p.digest === 'string' && p.terms) {
         let r: Awaited<ReturnType<typeof this.net.client.getTransaction<{ effects: true; events: true }>>> | null = null;
         try { r = await this.net.client.getTransaction({ digest: p.digest, include: { effects: true, events: true } }); }
@@ -203,6 +207,11 @@ export class Session {
         if (r?.$kind === 'Transaction' && r.Transaction.effects?.status.success === true) return finish(p.digest, r.Transaction.events, p.terms);
         if (r?.$kind === 'FailedTransaction' || r?.Transaction?.effects?.status.success === false) { await this.store.delete(key); return null; }
         if (r) throw new Error(`Sui found this bet (${p.digest}) but not its result. Nothing was sent; try again.`);
+        // A minute of slack past the close: after it the venue no longer takes this round's orders.
+        if (Date.now() > Date.parse(p.terms.closesAt) + 60_000) {
+          await this.store.put(key, { state: 'closed', digest: p.digest, print, terms: p.terms });
+          throw closed(p);
+        }
       }
       throw new Error(`This request is already pending or uncertain${p.digest ? ` (${p.digest})` : ''} and is not on chain yet. Check it on chain; do not send a new request for the same bet.`);
     };

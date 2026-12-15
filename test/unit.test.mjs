@@ -222,10 +222,36 @@ test('act needs the owner and a request id; a recorded request id never acts twi
   await assert.rejects(app.act(order), /found this request \(D6\) but not its result/);
   assert.equal((await store.get(k)).state, 'pending');
 
+  // Signed to run until epoch 10. Still epoch 10: the same bytes go again.
+  let epoch = '10';
+  client.getCurrentSystemState = async () => ({ systemState: { epoch } });
+  onLookup = () => { throw Object.assign(new Error('Transaction D7 not found'), { reason: 'notFound' }); };
+  onSend = () => ({ $kind: 'Transaction', Transaction: { digest: 'D7', effects: { status: { success: true } } } });
+  await store.put(k, { state: 'pending', digest: 'D7', print, bytes, signature: 'SIG', expires: '10' });
+  assert.equal(await app.act(order), 'D7');
+  // Epoch 12: it can never run. The id is closed with that answer, and a later retry gets it without asking the chain.
+  const sentBefore = sent.length;
+  epoch = '12';
+  await store.put(k, { state: 'pending', digest: 'D8', print, bytes, signature: 'SIG', expires: '10' });
+  await assert.rejects(app.act(order), /D8\) never reached Sui, and it was signed to run only until epoch 10\. It can no longer run/);
+  assert.deepEqual(await store.get(k), { state: 'expired', digest: 'D8', print, expires: '10' });
+  onLookup = () => { throw new Error('should not be asked'); };
+  await assert.rejects(app.act(order), /can no longer run/);
+  assert.equal(sent.length, sentBefore);
+  await store.delete(k);
+
+  // extra must build the same arguments every time: one that reads a clock is caught before anything is sent.
+  let n = 0;
+  await assert.rejects(app.act({ ...order, requestId: 'charge-0009', extra: (tx) => [tx.pure.u64(n++)] }), /different arguments on a second call/);
+
   // The node is down: unknown is not missing, so nothing is sent.
+  onLookup = () => { throw Object.assign(new Error('Transaction D6 not found'), { reason: 'notFound' }); };
+  await store.put(k, { state: 'pending', digest: 'D6', print, bytes, signature: 'SIG', expires: '10' });
+  client.getCurrentSystemState = async () => { throw new Error('connect ECONNREFUSED'); };
+  await assert.rejects(app.act(order), /Could not read the current epoch/);
   onLookup = () => { throw new Error('connect ECONNREFUSED'); };
   await assert.rejects(app.act(order), /Could not ask Sui/);
-  assert.equal(sent.length, 2);
+  assert.equal(sent.length, sentBefore);
 });
 
 test('openTx checks its numbers and moves only what the session can spend', async () => {
@@ -258,12 +284,32 @@ test('openTx checks its numbers and moves only what the session can spend', asyn
   assert.deepEqual(kinds(sui).slice(0, 2), ['SplitCoins', 'coin::send_funds']);
   assert.equal(sui.getData().commands[0].SplitCoins.coin.$kind, 'GasCoin');
   // Short: it refuses by default, and says the numbers. SUI keeps 0.1 SUI for gas.
-  await assert.rejects(make('0x2::sui::SUI', wallet(0, 50_000_000)).openTx(base), /up to 2000, but the wallet can put in 0, keeping 0.1 SUI for gas/);
-  await assert.rejects(make(USDC, wallet(200, 300, [[A, 300]])).openTx(base), /up to 2000, but the wallet can put in 500/);
+  await assert.rejects(make('0x2::sui::SUI', wallet(0, 50_000_000)).openTx(base), /needs 2000 in the address balance, but the wallet can put in 0, keeping 0.1 SUI for gas/);
+  await assert.rejects(make(USDC, wallet(200, 300, [[A, 300]])).openTx(base), /needs 2000 in the address balance, but the wallet can put in 500/);
   await assert.rejects(make(USDC, wallet(0, 0)).openTx({ ...base, ifShort: 'maybe' }), /ifShort/);
-  assert.deepEqual(await make(USDC, wallet(200, 300, [[A, 300]])).funding(base), { cap: 2000n, inAddressBalance: 200n, moving: 300n, short: 1500n });
-  assert.deepEqual(await make(USDC, wallet(5000, 0)).funding(base), { cap: 2000n, inAddressBalance: 5000n, moving: 0n, short: 0n });
-  assert.deepEqual(await make('0x2::sui::SUI', wallet(0, 600_000_000)).funding({ ...base, perWindow: 1_000_000_000n }), { cap: 1_000_000_000n, inAddressBalance: 0n, moving: 500_000_000n, short: 500_000_000n });
+  assert.deepEqual(await make(USDC, wallet(200, 300, [[A, 300]])).funding(base), { target: 2000n, lifetimeCap: 2000n, inAddressBalance: 200n, moving: 300n, short: 1500n });
+  assert.deepEqual(await make(USDC, wallet(5000, 0)).funding(base), { target: 2000n, lifetimeCap: 2000n, inAddressBalance: 5000n, moving: 0n, short: 0n });
+  assert.deepEqual(await make('0x2::sui::SUI', wallet(0, 600_000_000)).funding({ ...base, perWindow: 1_000_000_000n }), { target: 1_000_000_000n, lifetimeCap: 1_000_000_000n, inAddressBalance: 0n, moving: 500_000_000n, short: 500_000_000n });
+  // A year of $10 a month asks for one month up front, not the year: the window is what it needs to start.
+  const month = { ...base, maxSpend: 10n, perWindow: 10n, windowMs: 30 * 86_400_000, days: 360 };
+  const rich = make(USDC, wallet(0, 500, [[A, 500]]));
+  assert.deepEqual(await rich.funding(month), { target: 10n, lifetimeCap: 120n, inAddressBalance: 0n, moving: 10n, short: 0n });
+  assert.deepEqual(await rich.funding({ ...month, fund: 'lifetime' }), { target: 120n, lifetimeCap: 120n, inAddressBalance: 0n, moving: 120n, short: 0n });
+  assert.deepEqual(await rich.funding({ ...month, fund: 30n }), { target: 30n, lifetimeCap: 120n, inAddressBalance: 0n, moving: 30n, short: 0n });
+  await assert.rejects(rich.funding({ ...month, fund: 0n }), /fund is/);
+  await assert.rejects(rich.funding({ ...month, fund: 121n }), /fund is/);
+  await assert.rejects(rich.funding({ ...month, fund: 'all' }), /fund is/);
+  await assert.rejects(make(USDC, wallet(0, 50, [[A, 50]])).openTx({ ...month, fund: 'lifetime' }), /needs 120/);
+  assert.equal(kinds(await make(USDC, wallet(0, 50, [[A, 50]])).openTx(month))[0], 'SplitCoins');
+  // Topping up for later windows: only what is missing, from the owner's coins.
+  const top = await make(USDC, wallet(4, 500, [[A, 500]])).topUpTx({ owner: B, upTo: 10n });
+  assert.deepEqual(kinds(top), ['SplitCoins', 'coin::send_funds']);
+  assert.equal(top.getData().sender, B);
+  await assert.rejects(make(USDC, wallet(10, 500, [[A, 500]])).topUpTx({ owner: B, upTo: 10n }), /already holds 10/);
+  await assert.rejects(make(USDC, wallet(0, 0)).topUpTx({ owner: B, upTo: 10n }), /none of this coin/);
+  await assert.rejects(make(USDC, wallet(0, 5, [[A, 5]])).topUpTx({ owner: B, upTo: 10n }), /needs 10/);
+  assert.deepEqual(kinds(await make(USDC, wallet(0, 5, [[A, 5]])).topUpTx({ owner: B, upTo: 10n, ifShort: 'fund-part' })), ['coin::send_funds']);
+  await assert.rejects(make(USDC, wallet(0, 0)).topUpTx({ owner: B, upTo: 0n }), /upTo/);
   // Asked for: it opens with what is there. Whole coins go in without a split.
   const part = await make(USDC, wallet(200, 300, [[A, 300]])).openTx({ ...base, ifShort: 'fund-part' });
   assert.deepEqual(kinds(part).slice(0, 2), ['coin::send_funds', 'allowance::periodic_rate_limit']);
@@ -304,6 +350,15 @@ test('a bet cut off after sending is finished from the chain', async () => {
   onLookup = () => ({ $kind: 'FailedTransaction', FailedTransaction: { effects: { status: { success: false } } } });
   await assert.rejects(session.bet(bet));
   assert.equal(await store.get(k), undefined);
+  // Never reached Sui and its round has closed: it can never be placed. The id is closed, so a late retry never bets
+  // on a later round.
+  onLookup = () => { throw Object.assign(new Error('Transaction B4 not found'), { reason: 'notFound' }); };
+  const past = { ...terms, closesAt: new Date(Date.now() - 120_000).toISOString() };
+  await store.put(k, { state: 'pending', digest: 'B4', print, terms: past });
+  await assert.rejects(session.bet(bet), /B4\) never reached Sui, and its round closed at .* UTC, so it can no longer be placed/);
+  assert.equal((await store.get(k)).state, 'closed');
+  onLookup = () => { throw new Error('should not be asked'); };
+  await assert.rejects(session.bet(bet), /can no longer be placed/);
   // A record written before 0.3.0 (no terms) is never guessed at.
   await store.put(k, { state: 'pending', digest: 'B3', print });
   await assert.rejects(session.bet(bet), /pending or uncertain \(B3\)/);
