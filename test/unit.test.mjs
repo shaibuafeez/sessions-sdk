@@ -240,15 +240,31 @@ test('act needs the owner and a request id; a recorded request id never acts twi
   assert.equal(sent.length, sentBefore);
   await store.delete(k);
 
-  // extra must build the same arguments every time: one that reads a clock is caught before anything is sent.
+  // 0.4.1: it ran in the last moment of its final epoch, between the epoch read and the lookup. The first chain call
+  // sees epoch 10 and nothing landed; every call after sees epoch 11 and the request landed. The epoch is read first,
+  // so it comes back confirmed (0.4.0 looked first and would have closed it as "never reached Sui" though it spent).
+  let calls = 0;
+  const later = () => calls++ > 0;
+  client.getCurrentSystemState = async () => ({ systemState: { epoch: later() ? '11' : '10' } });
+  onLookup = () => { if (later()) return { $kind: 'Transaction', Transaction: { effects: { status: { success: true } } } }; throw Object.assign(new Error('Transaction D9 not found'), { reason: 'notFound' }); };
+  await store.put(k, { state: 'pending', digest: 'D9', print, bytes, signature: 'SIG', expires: '10' });
+  assert.equal(await app.act(order), 'D9');
+  assert.equal((await store.get(k)).state, 'confirmed');
+  assert.equal(sent.length, sentBefore);
+  await store.delete(k);
+
+  // extra must build the same arguments every time: one that counts, or reads a millisecond clock, is caught before
+  // anything is sent.
   let n = 0;
   await assert.rejects(app.act({ ...order, requestId: 'charge-0009', extra: (tx) => [tx.pure.u64(n++)] }), /different arguments on a second call/);
+  await assert.rejects(app.act({ ...order, requestId: 'charge-0010', extra: (tx) => [tx.pure.u64(BigInt(Date.now()))] }), /different arguments on a second call/);
 
   // The node is down: unknown is not missing, so nothing is sent.
   onLookup = () => { throw Object.assign(new Error('Transaction D6 not found'), { reason: 'notFound' }); };
   await store.put(k, { state: 'pending', digest: 'D6', print, bytes, signature: 'SIG', expires: '10' });
   client.getCurrentSystemState = async () => { throw new Error('connect ECONNREFUSED'); };
   await assert.rejects(app.act(order), /Could not read the current epoch/);
+  client.getCurrentSystemState = async () => ({ systemState: { epoch: '10' } });
   onLookup = () => { throw new Error('connect ECONNREFUSED'); };
   await assert.rejects(app.act(order), /Could not ask Sui/);
   assert.equal(sent.length, sentBefore);
@@ -287,15 +303,16 @@ test('openTx checks its numbers and moves only what the session can spend', asyn
   await assert.rejects(make('0x2::sui::SUI', wallet(0, 50_000_000)).openTx(base), /needs 2000 in the address balance, but the wallet can put in 0, keeping 0.1 SUI for gas/);
   await assert.rejects(make(USDC, wallet(200, 300, [[A, 300]])).openTx(base), /needs 2000 in the address balance, but the wallet can put in 500/);
   await assert.rejects(make(USDC, wallet(0, 0)).openTx({ ...base, ifShort: 'maybe' }), /ifShort/);
-  assert.deepEqual(await make(USDC, wallet(200, 300, [[A, 300]])).funding(base), { target: 2000n, lifetimeCap: 2000n, inAddressBalance: 200n, moving: 300n, short: 1500n });
-  assert.deepEqual(await make(USDC, wallet(5000, 0)).funding(base), { target: 2000n, lifetimeCap: 2000n, inAddressBalance: 5000n, moving: 0n, short: 0n });
-  assert.deepEqual(await make('0x2::sui::SUI', wallet(0, 600_000_000)).funding({ ...base, perWindow: 1_000_000_000n }), { target: 1_000_000_000n, lifetimeCap: 1_000_000_000n, inAddressBalance: 0n, moving: 500_000_000n, short: 500_000_000n });
+  // `cap` is 0.3.0's name for lifetimeCap, kept so code written for 0.3.0 still reads it.
+  assert.deepEqual(await make(USDC, wallet(200, 300, [[A, 300]])).funding(base), { target: 2000n, lifetimeCap: 2000n, inAddressBalance: 200n, moving: 300n, short: 1500n, cap: 2000n });
+  assert.deepEqual(await make(USDC, wallet(5000, 0)).funding(base), { target: 2000n, lifetimeCap: 2000n, inAddressBalance: 5000n, moving: 0n, short: 0n, cap: 2000n });
+  assert.deepEqual(await make('0x2::sui::SUI', wallet(0, 600_000_000)).funding({ ...base, perWindow: 1_000_000_000n }), { target: 1_000_000_000n, lifetimeCap: 1_000_000_000n, inAddressBalance: 0n, moving: 500_000_000n, short: 500_000_000n, cap: 1_000_000_000n });
   // A year of $10 a month asks for one month up front, not the year: the window is what it needs to start.
   const month = { ...base, maxSpend: 10n, perWindow: 10n, windowMs: 30 * 86_400_000, days: 360 };
   const rich = make(USDC, wallet(0, 500, [[A, 500]]));
-  assert.deepEqual(await rich.funding(month), { target: 10n, lifetimeCap: 120n, inAddressBalance: 0n, moving: 10n, short: 0n });
-  assert.deepEqual(await rich.funding({ ...month, fund: 'lifetime' }), { target: 120n, lifetimeCap: 120n, inAddressBalance: 0n, moving: 120n, short: 0n });
-  assert.deepEqual(await rich.funding({ ...month, fund: 30n }), { target: 30n, lifetimeCap: 120n, inAddressBalance: 0n, moving: 30n, short: 0n });
+  assert.deepEqual(await rich.funding(month), { target: 10n, lifetimeCap: 120n, inAddressBalance: 0n, moving: 10n, short: 0n, cap: 120n });
+  assert.deepEqual(await rich.funding({ ...month, fund: 'lifetime' }), { target: 120n, lifetimeCap: 120n, inAddressBalance: 0n, moving: 120n, short: 0n, cap: 120n });
+  assert.deepEqual(await rich.funding({ ...month, fund: 30n }), { target: 30n, lifetimeCap: 120n, inAddressBalance: 0n, moving: 30n, short: 0n, cap: 120n });
   await assert.rejects(rich.funding({ ...month, fund: 0n }), /fund is/);
   await assert.rejects(rich.funding({ ...month, fund: 121n }), /fund is/);
   await assert.rejects(rich.funding({ ...month, fund: 'all' }), /fund is/);
@@ -323,7 +340,12 @@ test('a bet cut off after sending is finished from the chain', async () => {
   const { SESSION_TYPE_PACKAGE } = await import('../dist/constants.js');
   const store = memoryStore();
   let onLookup = () => { throw Object.assign(new Error('Transaction x not found'), { reason: 'notFound' }); };
-  const client = { getTransaction: async ({ digest }) => onLookup(digest) };
+  // Sui's clock (the shared 0x6 object): 0.4.1 decides "the round has closed" by it, not by this machine's clock.
+  let chainNow = () => Date.now();
+  const client = {
+    getTransaction: async ({ digest }) => onLookup(digest),
+    getObject: async ({ objectId }) => { assert.equal(objectId, '0x6'); return { object: { json: { timestamp_ms: String(chainNow()) } } }; },
+  };
   const { session } = Session.create({ client, store });
   session.setOwner(B);
   const sha = async (s) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)))].map((x) => x.toString(16).padStart(2, '0')).join('');
@@ -359,6 +381,26 @@ test('a bet cut off after sending is finished from the chain', async () => {
   assert.equal((await store.get(k)).state, 'closed');
   onLookup = () => { throw new Error('should not be asked'); };
   await assert.rejects(session.bet(bet), /can no longer be placed/);
+  // This machine's clock runs fast: by it the round closed two minutes ago, but Sui says only 30 s. Not closed yet.
+  onLookup = () => { throw Object.assign(new Error('Transaction B5 not found'), { reason: 'notFound' }); };
+  const fastClosesAt = Date.now() - 120_000;
+  chainNow = () => fastClosesAt + 30_000;
+  await store.put(k, { state: 'pending', digest: 'B5', print, terms: { ...terms, closesAt: new Date(fastClosesAt).toISOString() } });
+  await assert.rejects(session.bet(bet), /pending or uncertain \(B5\) and is not on chain yet/);
+  assert.equal((await store.get(k)).state, 'pending');
+  // It lands between the clock read and the lookup (the first call sees 30 s past the close and nothing landed; later
+  // calls see 90 s and the bet landed): the clock is read first, so its receipt comes back, not "can no longer be placed".
+  let calls = 0;
+  const later = () => calls++ > 0;
+  chainNow = () => fastClosesAt + (later() ? 90_000 : 30_000);
+  onLookup = () => { if (later()) return { $kind: 'Transaction', Transaction: { effects: { status: { success: true } }, events: [{ eventType: `${SESSION_TYPE_PACKAGE}::prediction_agent::BetQueued`, bcs: queued }] } }; throw Object.assign(new Error('Transaction B5 not found'), { reason: 'notFound' }); };
+  assert.equal((await session.bet(bet)).digest, 'B5');
+  // Sui's clock cannot be read: unknown is not "closed".
+  await store.put(k, { state: 'pending', digest: 'B6', print, terms: past });
+  client.getObject = async () => { throw new Error('connect ECONNREFUSED'); };
+  await assert.rejects(session.bet(bet), /Could not read the time from Sui/);
+  assert.equal((await store.get(k)).state, 'pending');
+  chainNow = () => Date.now(); client.getObject = async () => ({ object: { json: { timestamp_ms: String(chainNow()) } } });
   // A record written before 0.3.0 (no terms) is never guessed at.
   await store.put(k, { state: 'pending', digest: 'B3', print });
   await assert.rejects(session.bet(bet), /pending or uncertain \(B3\)/);

@@ -77,6 +77,8 @@ export interface Funding {
   moving: bigint;
   /** What would still be missing from the target. 0 when fully funded. */
   short: bigint;
+  /** @deprecated 0.3.0's name for `lifetimeCap`. Kept so 0.3.0 code still reads it; `short` is now against `target`. */
+  cap: bigint;
 }
 
 export interface AppSession {
@@ -150,6 +152,8 @@ export async function fingerprint(fn: string, amount: bigint, extra?: (tx: Trans
     return JSON.stringify([fn, amount.toString(), inputs, commands], (_k, v) => (typeof v === 'bigint' ? v.toString() : v));
   };
   const first = once();
+  // A pause between the two builds, so an extra that reads a millisecond clock builds differently and is caught.
+  await new Promise((r) => setTimeout(r, 3));
   if (once() !== first) throw new Error('extra built different arguments on a second call. It must build the same ones every time (no clock or random values), or a retry could not match the first try. Nothing was sent.');
   return sha(first);
 }
@@ -179,7 +183,7 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
     const { balance } = await net.client.getBalance({ owner, coinType });
     const inAddressBalance = BigInt(balance.addressBalance ?? 0);
     const need = target - inAddressBalance;
-    const done = (moving: bigint, coins: string[] | 'gas', whole = false) => ({ target, lifetimeCap, inAddressBalance, moving, short: need > moving ? need - moving : 0n, coins, whole });
+    const done = (moving: bigint, coins: string[] | 'gas', whole = false) => ({ target, lifetimeCap, cap: lifetimeCap, inAddressBalance, moving, short: need > moving ? need - moving : 0n, coins, whole });
     if (need <= 0n) return done(0n, []);
     if (sameType(coinType, '0x2::sui::SUI')) {
       // SUI coins also pay this transaction's gas: take the amount from the gas coin and leave enough for gas.
@@ -239,7 +243,7 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
   async function funding(o: OpenOptions): Promise<Funding> {
     const { lifetimeCap, target } = limits(o);
     const { inAddressBalance, moving, short } = await plan(o.owner, target, lifetimeCap);
-    return { target, lifetimeCap, inAddressBalance, moving, short };
+    return { target, lifetimeCap, inAddressBalance, moving, short, cap: lifetimeCap };
   }
 
   async function topUpTx(o: { owner: string; upTo: bigint; ifShort?: 'refuse' | 'fund-part' }): Promise<Transaction> {
@@ -373,10 +377,15 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
     if (typeof p.digest !== 'string') throw new Error('This request is already pending or uncertain. Check it on chain; do not send it again under a new id.');
     if (p.state === 'confirmed') return p.digest;
     if (p.state === 'expired') throw expired(p);
+    // The epoch is read BEFORE the lookup. Read after it, a request that ran in the last moment of its final epoch
+    // (between the two calls) would be closed as "never reached Sui" although it spent, and a new id would spend
+    // again. Read first, an epoch already past the expiry means it cannot run from then on, so the lookup that
+    // follows sees it if it ever ran.
+    const pastExpiry = typeof p.expires === 'string' && await epochNow() > BigInt(p.expires);
     const seen = await lookup(p.digest);
     if (seen === 'done') { await store.put(rec.key, { state: 'confirmed', digest: p.digest, print: rec.print }); return p.digest; }
     if (seen === 'failed') { await store.delete(rec.key); return null; }
-    if (typeof p.expires === 'string' && await epochNow() > BigInt(p.expires)) {
+    if (pastExpiry) {
       // Past its last epoch and not on chain: it can never run. The id stays closed, so an old retry never charges late.
       await store.put(rec.key, { state: 'expired', digest: p.digest, print: rec.print, expires: p.expires });
       throw expired(p);

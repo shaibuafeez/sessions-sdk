@@ -126,6 +126,14 @@ export class Session {
     }
   }
 
+  /** Sui's own time (the shared clock, 0x6), for deciding whether a round has closed. Unknown is not "closed". */
+  private async chainMs(): Promise<number> {
+    let ms = NaN;
+    try { ms = Number(((await this.net.client.getObject({ objectId: '0x6', include: { json: true } })).object.json as { timestamp_ms?: string | number } | null)?.timestamp_ms); }
+    catch { /* below */ }
+    if (!Number.isFinite(ms) || ms <= 0) throw new Error('Could not read the time from Sui. Nothing was sent; try again.');
+    return ms;
+  }
   private async need(): Promise<string> {
     const owner = await this.owner();
     if (!owner) throw new Error('Nobody has approved this session yet. Send them approvalLink() first.');
@@ -201,6 +209,9 @@ export class Session {
       if (p.receipt) return p.receipt;
       if (p.state === 'closed' && p.terms) throw closed(p);
       if (typeof p.digest === 'string' && p.terms) {
+        // Sui's clock, read BEFORE the lookup (the bot's own clock may run fast). Past the close by a minute, the bet
+        // cannot run from then on, so the lookup that follows sees it if it ever ran.
+        const pastClose = await this.chainMs() > Date.parse(p.terms.closesAt) + 60_000;
         let r: Awaited<ReturnType<typeof this.net.client.getTransaction<{ effects: true; events: true }>>> | null = null;
         try { r = await this.net.client.getTransaction({ digest: p.digest, include: { effects: true, events: true } }); }
         catch (e: any) { if (!(e?.reason === 'notFound' || /not ?found/i.test(String(e?.message ?? e)))) throw new Error(`Could not ask Sui about this request (${p.digest}). Nothing was sent; try again.`); }
@@ -208,7 +219,7 @@ export class Session {
         if (r?.$kind === 'FailedTransaction' || r?.Transaction?.effects?.status.success === false) { await this.store.delete(key); return null; }
         if (r) throw new Error(`Sui found this bet (${p.digest}) but not its result. Nothing was sent; try again.`);
         // A minute of slack past the close: after it the venue no longer takes this round's orders.
-        if (Date.now() > Date.parse(p.terms.closesAt) + 60_000) {
+        if (pastClose) {
           await this.store.put(key, { state: 'closed', digest: p.digest, print, terms: p.terms });
           throw closed(p);
         }
