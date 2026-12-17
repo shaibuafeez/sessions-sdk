@@ -204,7 +204,7 @@ Any other agent: tell it to read `https://github.com/shaibuafeez/sessions-sdk/bl
 - **Move:** 16 tests (`move/example`): each limit, the wrong key, the wrong allowance, the wrong coin, pause, and that the money ends with the payee and none with the session key.
 - **End to end on a local Sui network** (`npm run test:local`): publish, approve (moving exactly what the session can spend), charge, a retried request that charges once, every limit refused by the chain, pause, resume, lower the cap, revoke, with exact balances.
 - **The starter:** an app made by `init` passes its own Move tests unchanged.
-- **On Sui mainnet:** the library is published at `0x7f25fcf3e7bcb1fb3fcf535f52bb96f978e8caea5e9a741079c673c755b2c27e` (registry `0x0d80a707c5b0cc12f68d879c0248192f8071347b4ff75fadc05c9c5242a0e2bd`). The client knows these ids.
+- **On Sui mainnet:** the library is published at `0x7f25fcf3e7bcb1fb3fcf535f52bb96f978e8caea5e9a741079c673c755b2c27e` (registry `0x0d80a707c5b0cc12f68d879c0248192f8071347b4ff75fadc05c9c5242a0e2bd`), and its current version 2 at `0xa0bbbc406301f2a9d0dcd924cd5bd131da6c74be8b3a9be43cf1de76c9eec26d`. The client knows these ids and calls the current version.
 - **Not yet:** no app has run a real session on the mainnet library, it is not on testnet, and it has not had an independent audit. Its publisher (Yosuku) can upgrade it.
 
 ## Already live: Bitcoin Higher or Lower

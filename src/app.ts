@@ -14,7 +14,7 @@ import { memoryStore, type Store } from './store.js';
 
 /** Where the yosuku_sessions library is published. Filled in per network as it ships; until then pass `sessions`.
  *  `package` is the first version (types keep it); `publishedAt` the newest (calls go there), set by an upgrade. */
-export const DEPLOYMENTS: Record<string, { package: string; registry: string; publishedAt?: string } | null> = { mainnet: { package: '0x7f25fcf3e7bcb1fb3fcf535f52bb96f978e8caea5e9a741079c673c755b2c27e', registry: '0x0d80a707c5b0cc12f68d879c0248192f8071347b4ff75fadc05c9c5242a0e2bd' }, testnet: null };
+export const DEPLOYMENTS: Record<string, { package: string; registry: string; publishedAt?: string } | null> = { mainnet: { package: '0x7f25fcf3e7bcb1fb3fcf535f52bb96f978e8caea5e9a741079c673c755b2c27e', registry: '0x0d80a707c5b0cc12f68d879c0248192f8071347b4ff75fadc05c9c5242a0e2bd', publishedAt: '0xa0bbbc406301f2a9d0dcd924cd5bd131da6c74be8b3a9be43cf1de76c9eec26d' }, testnet: null };
 
 export interface AppConfig {
   /** Your published package. */

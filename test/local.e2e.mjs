@@ -59,7 +59,7 @@ const plan = { owner: owner.toSuiAddress(), agent: biller.toSuiAddress(), maxSpe
 const huge = { ...plan, perWindow: 10n ** 9n * ONE };
 assert.ok((await app.funding(huge)).short > 0n);
 await assert.rejects(app.openTx(huge), /needs .* in the address balance, but the wallet can put in/);
-assert.deepEqual(await app.funding(plan), { target: 2n * ONE, lifetimeCap: 4n * ONE, inAddressBalance: 0n, moving: 2n * ONE, short: 0n });
+assert.deepEqual(await app.funding(plan), { target: 2n * ONE, lifetimeCap: 4n * ONE, inAddressBalance: 0n, moving: 2n * ONE, short: 0n, cap: 4n * ONE });   // cap: deprecated alias of lifetimeCap
 step('a session worth more than the wallet holds is refused before signing');
 await send(await app.openTx(plan), owner);
 let s = await app.session(owner.toSuiAddress(), biller.toSuiAddress());

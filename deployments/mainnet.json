@@ -2,6 +2,10 @@
   "network": "mainnet",
   "package": "0x7f25fcf3e7bcb1fb3fcf535f52bb96f978e8caea5e9a741079c673c755b2c27e",
   "registry": "0x0d80a707c5b0cc12f68d879c0248192f8071347b4ff75fadc05c9c5242a0e2bd",
-  "publishedAt": "2026-12-10T21:53:34.520273Z",
-  "note": "Upgradeable by the holder of upgradeCap. Not independently audited."
+  "publishedAt": "0xa0bbbc406301f2a9d0dcd924cd5bd131da6c74be8b3a9be43cf1de76c9eec26d",
+  "note": "Upgradeable by the holder of upgradeCap. Not independently audited.",
+  "version": 2,
+  "upgradeTransaction": "4c5Rr5wiQ6reLpmLzA2RDYi1TWuaMMcAUXXbiPPia9z1",
+  "upgradedAt": "2026-12-17T11:49:34.822Z",
+  "upgradeGasSui": 1.062635763
 }

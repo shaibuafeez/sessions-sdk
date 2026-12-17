@@ -1,6 +1,10 @@
 # Changelog
 
-## 0.5.0 (not released: waits on the library upgrade)
+## 0.5.0
+
+The library was upgraded on Sui mainnet to version 2 (package `0xa0bbbc406301f2a9d0dcd924cd5bd131da6c74be8b3a9be43cf1de76c9eec26d`,
+transaction `4c5Rr5wiQ6reLpmLzA2RDYi1TWuaMMcAUXXbiPPia9z1`). Types keep the first version's address.
+
 
 - **The library gets a version floor (Move, version 2).** Sui keeps every published version of a package callable, and
   an app keeps calling the version it was built against, so a fault found in the library could stay live in old apps.
