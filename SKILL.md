@@ -106,8 +106,14 @@ Add a test for every rule your action adds (a slippage bound, a fixed pool, a mi
 
 Do this before anything touches mainnet. The repository's `test/local.e2e.mjs` is a complete working run to copy.
 
-1. In another terminal: `sui start --with-faucet --force-regenesis`.
-2. Build with the library bundled in (it is not published locally): `sui move build --dump-bytecode-as-base64 --with-unpublished-dependencies --path move/<name>`, then publish those modules in a transaction (see the test file).
+1. In another terminal: `caffeinate -i sui start --with-faucet --force-regenesis` (on a Mac, `caffeinate -i` stops sleep from stalling the network).
+2. Build with the library bundled in (it is not published locally), naming testnet for both the CLI and the build, whatever the CLI's active environment is:
+
+   ```bash
+   sui move --client.env testnet build -e testnet --dump-bytecode-as-base64 --with-unpublished-dependencies --path move/<name>
+   ```
+
+   The package knows only `testnet` and `mainnet`, so a plain build with a `local` active environment fails ("Active environment local does not correspond to any of environments defined for the package"), and the CLI fetches the framework from its active environment, so a stopped local network fails with "tcp connect error". This command reads the framework from testnet (it needs the internet, not your local network). Then publish those modules in a transaction (see the test file).
 3. Use the published package as both your app and the library:
 
 ```ts
@@ -117,7 +123,9 @@ const app = defineApp(
 );
 ```
 
-`registry` is the object of type `<pkg>::session::Registry` created by the publish. `app.act()` always takes `owner`. (`ownerOf` reads Sui's GraphQL object index, which a plain local network does not run.)
+`registry` is the object of type `<pkg>::session::Registry` created by the publish: read it from the publish's `objectTypes` (`include: { effects: true, objectTypes: true }`), and the package id from the changed object whose `outputState` is `PackageWrite`. `app.act()` always takes `owner`. (`ownerOf` reads Sui's GraphQL object index, which a plain local network does not run.)
+
+To try a web page without real money, dApp Kit's `<WalletProvider enableUnsafeBurner>` gives an in-page wallet on the local network.
 
 ## 5. Publish (the user's step)
 
@@ -128,7 +136,15 @@ sui client --client.env mainnet publish --dry-run     # shows the gas; nothing i
 sui client --client.env mainnet publish               # the user's go-ahead first
 ```
 
-Pass `--client.env mainnet` rather than switching the user's active environment. The CLI must be new enough for mainnet's current protocol: 1.82.3 could no longer dry-run against it in December 2026, 1.86 could. If the dry run fails with a protocol or version error, ask the user to update Sui. Put the package id into `sessions.config.json` (or your `defineApp` call). On mainnet the client already knows the library's ids (package `0x7f25fcf3e7bcb1fb3fcf535f52bb96f978e8caea5e9a741079c673c755b2c27e`, registry `0x0d80a707c5b0cc12f68d879c0248192f8071347b4ff75fadc05c9c5242a0e2bd`). It is not published on testnet; there, pass `sessions: { package, registry }` from your own publish of the library.
+Pass `--client.env mainnet` rather than switching the user's active environment. The CLI must be new enough for mainnet's current protocol: 1.82.3 could no longer dry-run against it in December 2026, 1.86 could. The dry run is also the compatibility check (public nodes no longer answer JSON-RPC calls such as `sui_getProtocolConfig`). If it fails with a protocol or version error, ask the user to update Sui. Any gas budget under about 1.1 SUI fails with `InsufficientGas`.
+
+**When the user's SUI is in a browser wallet** (Slush), not the CLI, publish from the page. Build the bytes for mainnet (one module, linked to the library already there):
+
+```bash
+sui move --client.env mainnet build -e mainnet --dump-bytecode-as-base64 --path move/<name>
+```
+
+Without `--client.env mainnet` this fails while the CLI's active environment is testnet ("Object 0xa0bb... not found"): dependencies are read from the active environment. In the page: `tx.transferObjects([tx.publish({ modules, dependencies })], owner)`, signed in their wallet; the package id is the changed object whose `outputState` is `PackageWrite`. Put the package id into `sessions.config.json` (or your `defineApp` call). On mainnet the client already knows the library's ids (package `0x7f25fcf3e7bcb1fb3fcf535f52bb96f978e8caea5e9a741079c673c755b2c27e`, registry `0x0d80a707c5b0cc12f68d879c0248192f8071347b4ff75fadc05c9c5242a0e2bd`). It is not published on testnet; there, pass `sessions: { package, registry }` from your own publish of the library.
 
 ## 6. The client
 
@@ -166,11 +182,41 @@ const live = await app.session(owner, key.toSuiAddress());   // or null
 const pause = live && app.manageTx(live, 'pause');          // 'resume' | 'revoke' | { maxSpend: 5_000_000n }; anything else throws
 ```
 
+**The approval in a web page.** Use `@mysten/dapp-kit` 1.1.x: it fits `@mysten/sui` 2.x, which this SDK uses (`@mysten/dapp-kit-core` 2.x and `@mysten/slush-wallet` 2.x need `@mysten/sui` 3). dApp Kit 1.x makes a JSON-RPC client by default, and public nodes no longer serve JSON-RPC, so hand it a gRPC client, and execute through gRPC (its default execute calls `executeTransactionBlock`, which the gRPC client does not have). This ran on mainnet with Slush:
+
+```jsx
+import { SuiGrpcClient } from '@mysten/sui/grpc';
+import { fromBase64 } from '@mysten/sui/utils';
+import { SuiClientProvider, WalletProvider, useSignAndExecuteTransaction } from '@mysten/dapp-kit';
+
+const client = new SuiGrpcClient({ network: 'mainnet', baseUrl: 'https://fullnode.mainnet.sui.io:443' });
+const app = defineApp(config, { client });
+
+<SuiClientProvider networks={{ mainnet: {} }} defaultNetwork="mainnet" createClient={() => client}>
+  <WalletProvider autoConnect slushWallet={{ name: 'My app' }}>{/* your app */}</WalletProvider>
+</SuiClientProvider>
+
+// In a component:
+const { mutateAsync: signAndExecute } = useSignAndExecuteTransaction({
+  execute: async ({ bytes, signature }) => {
+    const r = await client.executeTransaction({ transaction: fromBase64(bytes), signatures: [signature], include: { effects: true } });
+    if (r.FailedTransaction) throw new Error('Failed on chain');
+    return { digest: r.Transaction.digest };
+  },
+});
+await signAndExecute({ transaction: await app.openTx({ owner, agent, maxSpend, perWindow, days }) });
+```
+
 Things that trip people up:
 
 - **Amounts are bigints in the coin's smallest unit.** USDC has 6 decimals: $5 is `5_000_000n`. SUI has 9. A plain number is refused.
 - **One action at a time per key.** `act` queues one key's calls in a process (parallel calls are fine; they run one after another) and finishes a cut-off earlier request first. Run each key in one process, or keep the key's SUI in its address balance.
 - **Networks.** `network: 'testnet'` or `'localnet'` in the config picks that network's endpoints.
+- **Request ids** are 8 to 80 letters, digits, `_` or `-` (`order-0001`, not `ab-1`). A retry with the same id returns the same digest and moves no money: do not count it as a second payment.
+- **Never assume coin objects exist** in transactions you build. Many wallets hold SUI only in the address balance.
+- **Payees receive into their address balance,** not as coin objects (the starter uses `coin::send_funds`), so tools that list only coins show 0; read `getBalance` (`addressBalance`). To move it on, `tx.splitCoins(tx.gas, [amount])` works from the address balance; about 0.001 SUI can stay behind.
+- **Reading gas and balances.** A gas payment entry with version 0 is an address-balance reservation, not a coin. Storage rebates land in the address balance when gas is paid from it (a revoke returns about 0.007 SUI): do not read that rise as coins being swept.
+- **What it costs on mainnet** (December 2026): publishing the starter about 1.05 SUI; `openTx` about 0.017 SUI (mostly storage); `topUpTx` about 0.0001; one `act` about 0.00016; a revoke pays back about 0.007.
 - **Gas.** The session key pays its own gas. Send its address a little SUI (0.1 SUI lasts a long time). It never holds the owner's money.
 - **Address balance.** Allowances spend the owner's address balance. `openTx` puts one window's worth there (`perWindow`, less what is already in it), in the same signature; for SUI it names the coins that pay its gas, takes the amount from them and leaves 0.1 SUI for gas. `fund: 'lifetime'` or an amount asks for more. If the wallet holds less, `openTx` refuses; ask for less or pass `ifShort: 'fund-part'`. For later windows the owner signs `app.topUpTx({ owner, upTo })`; money they deposit as coin objects needs that move before a session can spend it. Many wallets (Slush among them) can hold all their SUI in the address balance with no coin objects: then there is nothing to move, `openTx` needs nothing more when that balance covers the window, and `topUpTx` says "The wallet has none of this coin to put in". That is not an error to work around.
 - **Your own actions in a bigger transaction:** `app.call(tx, session, fn, amount, extra)` adds the action to a transaction you build yourself; then `app.execute(tx, key)`.
