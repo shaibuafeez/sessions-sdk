@@ -87,6 +87,8 @@ export async function readSessions(e: Endpoints, owner: string, agent?: string):
 
 /** Pause, resume or end a session, or bring home anything its account holds. Only `revoke` cannot be undone. */
 export function manageTx(s: SessionInfo, action: 'pause' | 'resume' | 'revoke' | 'return'): Transaction {
+  if (!s || typeof s.id !== 'string' || typeof s.owner !== 'string') throw new Error('No session to manage: pass one from readSessions().');
+  if (action !== 'pause' && action !== 'resume' && action !== 'revoke' && action !== 'return') throw new Error("action is 'pause', 'resume', 'revoke' or 'return'. Nothing was built.");
   const tx = new Transaction(); tx.setSender(s.owner);
   if (action === 'return') tx.moveCall({ target: fn('return_funds'), arguments: [tx.object(s.id), tx.object(s.wrapper), tx.object('0xacc'), tx.object.clock()] });
   else if (action === 'resume') tx.moveCall({ target: fn('resume'), arguments: [tx.object(s.id), tx.object.clock()] });

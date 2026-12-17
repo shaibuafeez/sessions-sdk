@@ -155,14 +155,16 @@ const digest = await app.act({ signer: key, owner, fn: 'act', amount: 5_000_000n
 // Reading and the owner's controls (owner-signed, in their wallet):
 const all = await app.sessions(owner);                       // each 'on' | 'paused' | 'expired' | 'revoked'
 const live = await app.session(owner, key.toSuiAddress());   // or null
-const pause = app.manageTx(live!, 'pause');                  // 'resume' | 'revoke' | { maxSpend: 5_000_000n }
+const pause = live && app.manageTx(live, 'pause');          // 'resume' | 'revoke' | { maxSpend: 5_000_000n }; anything else throws
 ```
 
 Things that trip people up:
 
-- **Amounts are in the coin's smallest unit.** USDC has 6 decimals: $5 is `5_000_000n`. SUI has 9.
+- **Amounts are bigints in the coin's smallest unit.** USDC has 6 decimals: $5 is `5_000_000n`. SUI has 9. A plain number is refused.
+- **One action at a time per key.** `act` queues one key's calls in a process (parallel calls are fine; they run one after another) and finishes a cut-off earlier request first. Run each key in one process, or keep the key's SUI in its address balance.
+- **Networks.** `network: 'testnet'` or `'localnet'` in the config picks that network's endpoints.
 - **Gas.** The session key pays its own gas. Send its address a little SUI (0.1 SUI lasts a long time). It never holds the owner's money.
-- **Address balance.** Allowances spend the owner's address balance. `openTx` puts one window's worth there (`perWindow`, less what is already in it), in the same signature; for SUI it takes that from the gas coin and leaves 0.1 SUI for gas. `fund: 'lifetime'` or an amount asks for more. If the wallet holds less, `openTx` refuses; ask for less or pass `ifShort: 'fund-part'`. For later windows the owner signs `app.topUpTx({ owner, upTo })`; money they deposit as coin objects needs that move before a session can spend it.
+- **Address balance.** Allowances spend the owner's address balance. `openTx` puts one window's worth there (`perWindow`, less what is already in it), in the same signature; for SUI it names the coins that pay its gas, takes the amount from them and leaves 0.1 SUI for gas. `fund: 'lifetime'` or an amount asks for more. If the wallet holds less, `openTx` refuses; ask for less or pass `ifShort: 'fund-part'`. For later windows the owner signs `app.topUpTx({ owner, upTo })`; money they deposit as coin objects needs that move before a session can spend it.
 - **Your own actions in a bigger transaction:** `app.call(tx, session, fn, amount, extra)` adds the action to a transaction you build yourself; then `app.execute(tx, key)`.
 - **The owner is yours to keep.** `act` always takes `owner`. Anyone can name any key in an approval (it only ever spends the namer's money), so a lookup by key can turn ambiguous at any time. Save the owner when they approve; `ownerOf(agent)` finds it once and refuses to guess between two.
 
@@ -187,13 +189,19 @@ Things that trip people up:
 | abort 9 | A zero amount or a zero cap |
 | abort 10 | That allowance name is already used |
 | abort 11 | Wrong coin |
+| abort 12 (`ERetired`) | This version of the library is retired; update `@yosuku/sessions` |
 | `sui::allowance::EExceedsRateLimit` | Over the window's limit |
+| `sui::allowance::EExceedsLifetimeCap` / `EExpired` | Over the lifetime cap / the session has ended |
 | `UNEXPECTED_VERIFIER_ERROR` in `sui::funds_accumulator` | The Sui CLI is older than 1.82 |
-| "Refused by the chain's own simulation; nothing was signed" | `act` or `execute` simulated, the chain said no, and nothing was sent |
+| "Refused by the chain's own simulation; nothing was signed: ..." | The chain said no before anything was signed. The words after the colon say why, then the chain's code: "the session is paused (abort code: 3, in session::spend)", "over this window's limit ... (sui::allowance::EExceedsRateLimit, ...)", "the signer is not this allowance's spender", "the address balance holds less than this needs" |
+| "Could not build the transaction; nothing was signed" | Not a refusal by the chain: a network or input problem while building. Nothing was sent |
+| "This key's earlier request (...) was cut off and could not be finished just now" | `act` tried to finish this key's earlier request first and could not reach Sui. It may still run and holds the key's gas coin. Try again in a moment |
+| "must be a bigint in the coin's smallest unit" | An amount was a plain number or a string. Write `5_000_000n` |
+| "action is 'pause', 'resume', 'revoke' or { maxSpend }" / "No session to manage" | A typo in `manageTx`, or `session()` returned null. Nothing was built |
 | "Pass owner: the wallet that approved this key" | `act` was called without the owner's address |
 | "Pass a requestId" | `act` was called without one. Name the action (an order id) and reuse it on a retry |
 | "This requestId belongs to a different action" | The id was used before for another function, amount or extra arguments. Nothing was sent |
-| "is not on chain, and Sui would not take its signed copy again" | An earlier try was cut off and can no longer run as signed (usually the key has sent other transactions since). Check its digest on chain before sending it under a new id |
+| "is not on chain, and Sui would not take its signed copy again" | An earlier try was cut off and can no longer run as signed (the key's gas coin was spent outside `act` since). Check its digest on chain before sending it under a new id |
 | "This needs ... in the address balance, but the wallet can put in ..." | `openTx` or `topUpTx` found less than it asks for. Ask for less (`fund`, `perWindow`), add funds, or pass `ifShort: 'fund-part'` |
 | "never reached Sui, and it was signed to run only until epoch ..." | A cut-off request expired before it landed. Nothing was spent by it; the id stays closed. Use a new id to act now |
 | "is not on chain and was signed to run only until epoch ... It is closed for good from epoch ..." | It can no longer run, but the answer is final only an epoch later. Do not act again under a new id before then |

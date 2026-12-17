@@ -34,6 +34,13 @@ const out = resolve(dirFlag >= 0 && rest[dirFlag + 1] ? rest[dirFlag + 1] : name
 if (existsSync(out)) { console.error(`${out} already exists. Nothing was written.`); process.exit(1); }
 
 const Type = name.split('_').filter(Boolean).map((w) => w[0].toUpperCase() + w.slice(1)).join('');
+// Names that do not compile, found by building the starter under each (Sui 1.82.3): types the starter already uses,
+// framework and library names, and Move keywords.
+const TAKEN_TYPES = new Set(['Allowance', 'AllowanceProposal', 'AllowanceWithdrawal', 'Balance', 'Clock', 'Destination', 'Registry', 'Scenario', 'Session', 'Self']);
+const TAKEN_NAMES = new Set(['std', 'sui', 'tx_context', 'vector', 'yosuku_sessions']);
+const KEYWORDS = new Set(['abort', 'as', 'break', 'const', 'continue', 'copy', 'else', 'enum', 'false', 'for', 'friend', 'fun', 'if', 'let', 'loop', 'match', 'module', 'move', 'mut', 'native', 'public', 'return', 'struct', 'true', 'type', 'use', 'while']);
+if (KEYWORDS.has(name)) { console.error(`"${name}" is a Move keyword, so it cannot name a module. Pick another, like ${name.replace(/_+$/, "")}_app. Nothing was written.`); process.exit(1); }
+if (TAKEN_TYPES.has(Type) || TAKEN_NAMES.has(name)) { console.error(`"${name}" clashes with a name the starter already uses (${TAKEN_NAMES.has(name) ? name : Type}), so it would not compile. Pick another, like ${name.replace(/_+$/, "")}_app. Nothing was written.`); process.exit(1); }
 const FRAMEWORK = '719fb2960ccfbf9f4d33041f8ea5146d30671696';
 const dep = (sub: string) => `{ git = "https://github.com/MystenLabs/sui.git", subdir = "crates/sui-framework/packages/${sub}", rev = "${FRAMEWORK}" }`;
 
@@ -218,7 +225,11 @@ export const approval = (owner, destination) => app.openTx({
 export const act = (owner, amount, requestId) => app.act({ signer: key, owner, fn: 'act', amount, requestId });
 
 // 4. The owner stays in charge: pause, resume, lower the cap, or end it.
-export const end = async (owner) => app.manageTx(await app.session(owner, key.toSuiAddress()), 'revoke');
+export const end = async (owner) => {
+  const s = await app.session(owner, key.toSuiAddress());
+  if (!s) throw new Error('No live session to end.');
+  return app.manageTx(s, 'revoke');
+};
 `,
 
   'README.md': `# ${name}

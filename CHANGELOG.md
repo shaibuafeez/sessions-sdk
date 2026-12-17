@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.6.0
+
+Fixes from an outside review of 0.5.0, each reproduced on a local Sui network first and now in `npm run test:local`.
+
+- **Two orders for the same amount were one charge.** Nothing in the transaction was unique to a request, so two request
+  ids for one amount, built at the same moment (or one cut off and then another), signed the same bytes: Sui ran it once
+  and both were reported done. Each request now carries a value made from its own id, as an unused input and as the
+  nonce of its expiry. Three such charges at once are three charges.
+- **Parallel charges from one key mostly failed,** and the losers could not be retried for a day or two: they all named
+  the key's one gas coin. `act()` now runs one key's requests one after another in a process, and first finishes any
+  earlier request of that key that was cut off (sent again, it runs once; built after a newer one, it lost its gas
+  coin). One that cannot be finished and still names the coin stops the new request with a clear message.
+  **Behaviour change:** a cut-off request now runs before the key's next one, inside its signed window, instead of being
+  left to die. It still never runs after that window.
+- **A key whose SUI was in its address balance could not act at all** (found while fixing the above): Sui refuses an
+  epoch expiry on a transaction with no coin inputs. Requests now use a `ValidDuring` expiry, which works either way.
+  Such a key names no coin, so several processes can share it.
+- **A SUI approval or top-up moved the whole wallet into the address balance** once it held any SUI: left to choose,
+  `@mysten/sui` pays gas partly from the address balance and merges every coin. `openTx` and `topUpTx` now name the
+  coins that pay their gas (the fewest that cover the amount and 0.1 SUI), so only the amount asked moves.
+- **`act()` slowed as a wallet's sessions piled up** (87 calls with 41 sessions) and stopped past 1,000 allowances.
+  Sessions and allowances are read in batches of 50, allowances only when one of the app's sessions can match, with no
+  cap; `act` remembers the live session per owner and key and reads it again once on a refusal. 17 sessions: 7 calls,
+  then 3.
+- **`network: 'testnet'` or `'localnet'` still connected to mainnet** unless a URL was passed. Each network now has its
+  own endpoints (`endpoints(options, network)`).
+- **A mistyped `manageTx` action paused and left the allowance live,** in the app client and in the bets client. Both now
+  refuse anything but their actions, and a null session. The `init` example checks for no live session.
+- **`init` made starters that did not compile** for 45 names (destination, session, clock, balance, allowance,
+  registry, scenario, std, sui, vector, tx_context, Move keywords...), found by building the starter under each. It now
+  refuses exactly those, before writing anything.
+- **Refusals in words.** A refusal found while building (Move aborts, the allowance's spender check, an empty address
+  balance) now reads "Refused by the chain's own simulation; nothing was signed: <reason>", with the chain's code kept
+  ("abort code: 3, in session::spend"). Other build failures read "Could not build the transaction; nothing was signed".
+- Plain numbers for amounts get a clear message instead of a TypeError. `appType` must be a Move struct name, and
+  `ownerOf` sends it as a GraphQL variable.
+
+Bets (`@yosuku/sessions/predict`) are unchanged: the gas station picks their gas coin.
+
 ## 0.5.0
 
 The library was upgraded on Sui mainnet to version 2 (package `0xa0bbbc406301f2a9d0dcd924cd5bd131da6c74be8b3a9be43cf1de76c9eec26d`,

@@ -11,7 +11,7 @@ const A = '0x' + 'a'.repeat(64), B = '0x' + 'b'.repeat(64), C = '0x' + 'c'.repea
 
 // A stand-in for client.ledgerService: each call returns { response } like the gRPC client does. A "not found" carries
 // the node's stamps the way Sui's replies do.
-function ledger({ tx = () => ({}), info = () => ({ epoch: 10n, checkpointHeight: 500n }), epoch = () => null } = {}) {
+function ledger({ tx = () => ({}), info = () => ({ epoch: 10n, checkpointHeight: 500n, chainId: '4btiuiMPvEENsttpZC7CZ53DruC3MAgfznDbASZ7DR6S' }), epoch = () => null } = {}) {
   const call = (f) => ({ response: (async () => f())() });
   return {
     getTransaction: (req) => call(() => tx(req.digest)),
@@ -314,10 +314,12 @@ test('openTx checks its numbers and moves only what the session can spend', asyn
   const { defineApp } = await import('../dist/index.js');
   const P = '0x' + '1'.repeat(64), R = '0x' + '2'.repeat(64);
   const USDC = '0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC';
-  const wallet = (addressBalance, coinBalance, coins = []) => ({
+  const DIGEST = '11111111111111111111111111111111';
+  const wallet = (addressBalance, coinBalance, coins = coinBalance ? [[D, coinBalance]] : []) => ({
     getBalance: async () => ({ balance: { addressBalance: String(addressBalance), coinBalance: String(coinBalance), balance: String(addressBalance + coinBalance) } }),
-    listCoins: async () => ({ objects: coins.map(([objectId, balance]) => ({ objectId, balance: String(balance) })), hasNextPage: false, cursor: null }),
+    listCoins: async () => ({ objects: coins.map(([objectId, balance]) => ({ objectId, balance: String(balance), version: '7', digest: DIGEST })), hasNextPage: false, cursor: null }),
   });
+  const D = '0x' + 'd'.repeat(64), E = '0x' + 'e'.repeat(64);
   const kinds = (tx) => tx.getData().commands.map((c) => c.$kind === 'MoveCall' ? `${c.MoveCall.module}::${c.MoveCall.function}` : c.$kind);
   const make = (coinType, client) => defineApp({ package: P, module: 'subscription', coinType, sessions: { package: P, registry: R } }, { client });
   const base = { owner: B, agent: C, maxSpend: 1000n, perWindow: 2000n, days: 7 };   // one window, so the lifetime cap is 2000
@@ -335,10 +337,14 @@ test('openTx checks its numbers and moves only what the session can spend', asyn
   assert.ok(objects.includes(B) && !objects.includes(A));
   // Enough already there: nothing moves.
   assert.deepEqual(kinds(await make(USDC, wallet(5000, 9000, [[A, 9000]])).openTx(base)).slice(0, 1), ['allowance::periodic_rate_limit']);
-  // SUI: taken from the gas coin.
-  const sui = await make('0x2::sui::SUI', wallet(0, 10_000_000_000)).openTx(base);
+  // SUI: split from the gas, and the gas is paid with coins named here, the fewest that cover it and 0.1 SUI. Never
+  // left to the Sui SDK: once the address balance holds SUI, it pays gas partly from there and every coin ends up in it.
+  const sui = await make('0x2::sui::SUI', wallet(5, 10_000_000_000)).openTx(base);
   assert.deepEqual(kinds(sui).slice(0, 2), ['SplitCoins', 'coin::send_funds']);
   assert.equal(sui.getData().commands[0].SplitCoins.coin.$kind, 'GasCoin');
+  assert.deepEqual(sui.getData().gasData.payment, [{ objectId: D, version: '7', digest: DIGEST }]);
+  const two = await make('0x2::sui::SUI', wallet(0, 0, [[A, 60_000_000], [E, 5], [D, 90_000_000]])).openTx({ ...base, maxSpend: 50_000_000n, perWindow: 50_000_000n });
+  assert.deepEqual(two.getData().gasData.payment.map((p) => p.objectId), [D, A]);
   // Short: it refuses by default, and says the numbers. SUI keeps 0.1 SUI for gas.
   await assert.rejects(make('0x2::sui::SUI', wallet(0, 50_000_000)).openTx(base), /needs 2000 in the address balance, but the wallet can put in 0, keeping 0.1 SUI for gas/);
   await assert.rejects(make(USDC, wallet(200, 300, [[A, 300]])).openTx(base), /needs 2000 in the address balance, but the wallet can put in 500/);
@@ -484,4 +490,69 @@ test('a damaged file record says so instead of failing later', async () => {
   writeFileSync(join(dir, file), '{"a":');
   await assert.rejects(s.get('k'), /damaged/);
   assert.equal(readdirSync(dir).filter((f) => f.endsWith('.tmp')).length, 0);
+});
+
+test('found in review 6: the network picks its endpoints, inputs are checked, a typo never just pauses', async () => {
+  const { defineApp, endpoints, newSessionKey } = await import('../dist/index.js');
+  const { why } = await import('../dist/app.js');
+  const { manageTx: betManage } = await import('../dist/predict.js');
+  const P = '0x' + '1'.repeat(64), R = '0x' + '2'.repeat(64);
+  const config = { package: P, module: 'subscription', coinType: '0x2::sui::SUI', sessions: { package: P, registry: R } };
+
+  // network: 'testnet' or 'localnet' used to reach mainnet unless a URL was passed.
+  assert.equal(endpoints().graphqlUrl, 'https://graphql.mainnet.sui.io/graphql');
+  assert.equal(endpoints({}, 'testnet').graphqlUrl, 'https://graphql.testnet.sui.io/graphql');
+  assert.equal(endpoints({}, 'localnet').graphqlUrl, 'http://127.0.0.1:9125/graphql');
+  assert.equal(endpoints({ graphqlUrl: 'http://x/graphql' }, 'testnet').graphqlUrl, 'http://x/graphql');
+  assert.throws(() => endpoints({}, 'devnet'), /network is/);
+  assert.equal(defineApp({ ...config, network: 'testnet' }).net.network, 'testnet');
+
+  // appType is a Move struct name; it goes into a GraphQL query.
+  assert.throws(() => defineApp({ ...config, appType: 'X\" } } {' }), /appType must be a Move struct name/);
+  let body;
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (_u, init) => { body = JSON.parse(init.body); return new Response(JSON.stringify({ data: { objects: { pageInfo: { hasNextPage: false }, nodes: [] } } })); };
+  try { assert.equal(await defineApp(config).ownerOf(A), null); } finally { globalThis.fetch = realFetch; }
+  assert.match(body.variables.type, /::session::Session<.*::subscription::Subscription>$/);
+  assert.doesNotMatch(body.query, /Subscription/);
+
+  // Amounts are bigints. A plain number gets a clear message instead of a TypeError.
+  const app = defineApp(config, { client: {} });
+  const base = { owner: B, agent: C, maxSpend: 1000n, perWindow: 2000n, days: 7 };
+  await assert.rejects(app.openTx({ ...base, maxSpend: 1000 }), /maxSpend must be a bigint .* write 1000n/);
+  await assert.rejects(app.openTx({ ...base, perWindow: '2000' }), /perWindow must be a bigint/);
+  await assert.rejects(app.openTx({ ...base, lifetimeCap: 5 }), /lifetimeCap must be a bigint/);
+  await assert.rejects(app.openTx({ ...base, fund: 5 }), /fund must be a bigint/);
+  await assert.rejects(app.topUpTx({ owner: B, upTo: 5 }), /upTo must be a bigint/);
+  const { key } = newSessionKey();
+  await assert.rejects(app.act({ signer: key, owner: B, fn: 'charge', amount: 5, requestId: 'charge-0001' }), /amount must be a bigint/);
+  await assert.rejects(app.act({ signer: key, owner: B, fn: 'charge', amount: 0n, requestId: 'charge-0001' }), /amount must be above 0/);
+  const s = { id: A, owner: B, agent: C, state: 'on', allowance: { id: A, capId: B }, maxSpend: 10n, expiresMs: Date.now() + 1e6 };
+  const { Transaction } = await import('@mysten/sui/transactions');
+  assert.throws(() => app.spendArgs(new Transaction(), s, 5), /amount must be a bigint/);
+  assert.throws(() => app.spendArgs(new Transaction(), null, 5n), /No session/);
+
+  // manageTx: a mistyped action, or no session, builds nothing. It used to pause and leave the allowance live.
+  assert.throws(() => app.manageTx(s, 'revok'), /action is 'pause', 'resume', 'revoke' or \{ maxSpend \}/);
+  assert.throws(() => app.manageTx(s, { maxSpend: 5 }), /maxSpend must be a bigint/);
+  assert.throws(() => app.manageTx(s, { maxSpend: 0n }), /above 0/);
+  assert.throws(() => app.manageTx(null, 'revoke'), /No session to manage/);
+  assert.ok(app.manageTx(s, 'revoke'));
+  const bet = { id: A, owner: B, wrapper: C, allowance: { id: A, capId: B } };
+  assert.throws(() => betManage(bet, 'revok'), /action is 'pause', 'resume', 'revoke' or 'return'/);
+  assert.throws(() => betManage(null, 'pause'), /No session to manage/);
+
+  // Refusals in words, with the chain's own code kept.
+  assert.equal(why({ MoveAbort: { abortCode: '3', location: { module: 'session', functionName: 'spend' } } }), 'the session is paused (abort code: 3, in session::spend)');
+  assert.match(why({ MoveAbort: { abortCode: '1383', location: { module: 'allowance', functionName: 'withdraw' }, cleverError: { constantName: 'EExceedsRateLimit' } } }), /^over this window's limit.*sui::allowance::EExceedsRateLimit/);
+  assert.match(why(new Error('Transaction resolution failed: Insufficient address balance ... requires 100 but only 7 is available')), /holds less than this needs \(100 needed, 7 there\)/);
+});
+
+test('init refuses the names that do not compile', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const dir = mkdtempSync(join(tmpdir(), 'init-'));
+  const init = (n) => { try { execFileSync('node', [new URL('../dist/cli.js', import.meta.url).pathname, 'init', n], { cwd: dir, encoding: 'utf8', stdio: 'pipe' }); return 'made'; } catch (e) { return String(e.stderr); } };
+  for (const n of ['destination', 'session', 'clock', 'balance', 'allowance', 'registry', 'scenario', 'std', 'sui', 'vector', 'tx_context']) assert.match(init(n), /clashes with a name the starter already uses/, n);
+  for (const n of ['move', 'struct', 'match']) assert.match(init(n), /is a Move keyword/, n);
+  assert.equal(init('coin_tips'), 'made');
 });

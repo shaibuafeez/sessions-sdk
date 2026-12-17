@@ -160,13 +160,18 @@ await app.act({
 | `sessions()` | Every session a wallet has with your app, each `on`, `paused`, `expired` or `revoked`. |
 | `session()` | The live session between one wallet and one key, or `null`. |
 | `ownerOf()` | Who approved a key, read once from the chain. Refuses to guess between two wallets. |
-| `manageTx()` | The owner's controls: `'pause'`, `'resume'`, `'revoke'` or `{ maxSpend }`. |
+| `manageTx()` | The owner's controls: `'pause'`, `'resume'`, `'revoke'` or `{ maxSpend }`. Anything else is refused, not read as a pause. |
 
 - **One master secret, many users.** `deriveSessionKey(master, userId)` gives each user their own key, so a bot with a thousand users guards one secret and keeps no key table.
 - **The owner.** `act()` always takes it. Anyone can open a session naming any key, so a lookup by key can turn ambiguous later. Store the owner at approval; `ownerOf()` finds it once.
-- **Retries.** Every `act()` takes a `requestId` (an order id, a message id). The signed transaction is recorded before it is sent, and a retry returns the first digest; if the first attempt was cut off, the retry looks it up on chain and, if it is not there, sends the same signed transaction again (Sui runs it once). Signed requests expire after the next epoch, so a retry days later gets a final answer instead of a late charge. That answer comes from one node's own reply (Sui stamps it with the node's epoch and history), a full epoch after the expiry. The id covers the function, the amount and your extra arguments, so `extra` must build the same arguments every time (no clock or random values). Pass a durable store in a bot: `defineApp(config, { store: fileStore('./.sessions') })`, with `fileStore` from `@yosuku/sessions/node`.
+- **Retries.** Every `act()` takes a `requestId` (an order id, a message id). The signed transaction is recorded before it is sent, and a retry returns the first digest; if the first attempt was cut off, the retry looks it up on chain and, if it is not there, sends the same signed transaction again (Sui runs it once). Signed requests expire after the next epoch, so a retry days later gets a final answer instead of a late charge. That answer comes from one node's own reply (Sui stamps it with the node's epoch and history), a full epoch after the expiry. The id covers the function, the amount and your extra arguments, so `extra` must build the same arguments every time (no clock or random values). Each request id signs its own transaction, so two orders for the same amount are two charges. Pass a durable store in a bot: `defineApp(config, { store: fileStore('./.sessions') })`, with `fileStore` from `@yosuku/sessions/node`.
+- **One charge at a time per key.** A key pays gas with its own coin, and two transactions naming the same coin at once can both stall until the epoch ends. So `act()` runs one key's requests one after another in a process (call it in parallel; they queue), and before a new one it finishes any earlier request of that key that was cut off. Run each key in one process. A key whose SUI is in its address balance names no coin, so several processes can share it.
 - **Gas.** The session key pays its own gas, so send it a little SUI. It holds none of the owner's money.
-- **Address balance.** Allowances spend a wallet's address balance, not its coin objects. `openTx` puts one window's worth there (`perWindow`, less what is already in it), in the same signature: a year of $10 a month needs $10 to start, not $120. `fund: 'lifetime'` or an amount asks for more, and `topUpTx()` adds more later. For SUI it takes that from the gas coin and leaves 0.1 SUI for gas. If the wallet holds less, `openTx` refuses; pass `ifShort: 'fund-part'` to open it with what is there.
+- **Amounts are bigints** in the coin's smallest unit (`5_000_000n`); a plain number is refused with a message saying so.
+- **Networks.** `network: 'testnet'` or `'localnet'` picks that network's public endpoints; pass `grpcUrl`, `graphqlUrl` or `client` to use your own.
+- **Address balance.** Allowances spend a wallet's address balance, not its coin objects. `openTx` puts one window's worth there (`perWindow`, less what is already in it), in the same signature: a year of $10 a month needs $10 to start, not $120. `fund: 'lifetime'` or an amount asks for more, and `topUpTx()` adds more later. For SUI it names the coins that pay its gas, takes the amount from them and leaves 0.1 SUI for gas, so only that amount moves. If the wallet holds less, `openTx` refuses; pass `ifShort: 'fund-part'` to open it with what is there.
+
+  One thing outside this SDK: once a wallet has SUI in its address balance, a transaction that newer Sui SDKs build without naming its gas coins pays gas partly from that balance and moves every SUI coin of the wallet into it (seen with `@mysten/sui` 2.39). The SUI is still the owner's, and an allowance can only spend what its limits allow, but it is no longer in coins. Transactions from this SDK name their gas coins.
 
 ## What a session guarantees
 
@@ -202,7 +207,7 @@ Any other agent: tell it to read `https://github.com/shaibuafeez/sessions-sdk/bl
 ## What is proven, and what is not
 
 - **Move:** 21 tests (`move/example`): each limit, the wrong key, the wrong allowance, the wrong coin, pause, the version floor, and that the money ends with the payee and none with the session key.
-- **End to end on a local Sui network** (`npm run test:local`): publish, approve (moving exactly what the session can spend), charge, a retried request that charges once, every limit refused by the chain, pause, resume, lower the cap, revoke, with exact balances.
+- **End to end on a local Sui network** (`npm run test:local`): publish, approve (moving exactly what the session can spend), charge, a retried request that charges once, every limit refused by the chain, pause, resume, lower the cap, revoke, with exact balances. Also, from an outside review: three charges for the same amount at once (three charges), a cut-off charge then another (both, once each), three different charges at once from one key, a key paying gas from its address balance, a SUI top-up when the address balance already holds SUI (only the amount asked moves), and a charge with 17 sessions on one wallet (7 calls, then 3).
 - **The starter:** an app made by `init` passes its own Move tests unchanged.
 - **On Sui mainnet:** the library is published at `0x7f25fcf3e7bcb1fb3fcf535f52bb96f978e8caea5e9a741079c673c755b2c27e` (registry `0x0d80a707c5b0cc12f68d879c0248192f8071347b4ff75fadc05c9c5242a0e2bd`), and its current version 2 at `0xa0bbbc406301f2a9d0dcd924cd5bd131da6c74be8b3a9be43cf1de76c9eec26d`. The client knows these ids and calls the current version.
 - **Not yet:** no app has run a real session on the mainnet library, it is not on testnet, and it has not had an independent audit. Its publisher (Yosuku) can upgrade it.
@@ -268,13 +273,13 @@ Nothing is stuck. The money never left the owner's wallet, and they can revoke w
 <details>
 <summary><b>Which coins work, and who pays gas?</b></summary>
 <br>
-Any coin type: a session spends exactly one, set when the owner approves. The session key pays its own gas, so send it a little SUI. For a SUI session, the approval takes what the session can spend from the owner's gas coin and leaves 0.1 SUI for gas.
+Any coin type: a session spends exactly one, set when the owner approves. The session key pays its own gas, so send it a little SUI. For a SUI session, the approval takes what the session can spend from the coins that pay its gas and leaves 0.1 SUI for gas.
 </details>
 
 <details>
 <summary><b>Does it work on testnet?</b></summary>
 <br>
-The library is not published on testnet yet. Publish your own copy and pass <code>sessions: { package, registry }</code> to <code>defineApp</code>. On a local network, <code>npm run test:local</code> does all of this for you.
+The library is not published on testnet yet. Publish your own copy and pass <code>network: 'testnet'</code> and <code>sessions: { package, registry }</code> to <code>defineApp</code>. On a local network, <code>npm run test:local</code> does all of this for you.
 </details>
 
 <details id="is-it-audited">

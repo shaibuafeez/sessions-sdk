@@ -2,14 +2,24 @@ import { SuiGrpcClient } from '@mysten/sui/grpc';
 import { isValidSuiAddress, normalizeSuiAddress } from '@mysten/sui/utils';
 import { GAS_URL, GRAPHQL_URL, GRPC_URL, SESSION_TYPE_PACKAGE, SITE } from './constants.js';
 
-export interface Endpoints { site: string; gasUrl: string; graphqlUrl: string; client: SuiGrpcClient }
+export type Network = 'mainnet' | 'testnet' | 'localnet';
+export interface Endpoints { network: Network; site: string; gasUrl: string; graphqlUrl: string; client: SuiGrpcClient }
 export interface EndpointOptions { site?: string; gasUrl?: string; graphqlUrl?: string; grpcUrl?: string; client?: SuiGrpcClient }
 
-export function endpoints(o: EndpointOptions = {}): Endpoints {
+/** Each network's public endpoints. A local network is `sui start` on this machine (GraphQL needs --with-graphql). */
+const NETWORKS: Record<Network, { grpc: string; graphql: string }> = {
+  mainnet: { grpc: GRPC_URL, graphql: GRAPHQL_URL },
+  testnet: { grpc: 'https://fullnode.testnet.sui.io:443', graphql: 'https://graphql.testnet.sui.io/graphql' },
+  localnet: { grpc: 'http://127.0.0.1:9000', graphql: 'http://127.0.0.1:9125/graphql' },
+};
+
+export function endpoints(o: EndpointOptions = {}, network: Network = 'mainnet'): Endpoints {
+  const n = NETWORKS[network];
+  if (!n) throw new Error("network is 'mainnet', 'testnet' or 'localnet'.");
   const trim = (u: string) => u.replace(/\/$/, '');
   return {
-    site: trim(o.site ?? SITE), gasUrl: trim(o.gasUrl ?? GAS_URL), graphqlUrl: o.graphqlUrl ?? GRAPHQL_URL,
-    client: o.client ?? new SuiGrpcClient({ network: 'mainnet', baseUrl: o.grpcUrl ?? GRPC_URL }),
+    network, site: trim(o.site ?? SITE), gasUrl: trim(o.gasUrl ?? GAS_URL), graphqlUrl: o.graphqlUrl ?? n.graphql,
+    client: o.client ?? new SuiGrpcClient({ network, baseUrl: o.grpcUrl ?? n.grpc }),
   };
 }
 
@@ -88,13 +98,13 @@ export async function absent(client: SuiGrpcClient, digest: string): Promise<Nod
   }
 }
 
-/** The epoch and newest checkpoint a node has, read when a request is signed. A node that lags gives lower numbers,
- *  which only make the request expire sooner and the later history check stricter. */
-export async function tip(client: SuiGrpcClient): Promise<{ epoch: bigint; height: bigint }> {
-  let r: { epoch?: bigint; checkpointHeight?: bigint } | null = null;
+/** The epoch, newest checkpoint and chain id a node has, read when a request is signed. A node that lags gives lower
+ *  numbers, which only make the request expire sooner and the later history check stricter. */
+export async function tip(client: SuiGrpcClient): Promise<{ epoch: bigint; height: bigint; chain: string }> {
+  let r: { epoch?: bigint; checkpointHeight?: bigint; chainId?: string } | null = null;
   try { r = await client.ledgerService.getServiceInfo({}, { timeout: ASK_MS }).response; } catch { /* below */ }
-  if (typeof r?.epoch !== 'bigint' || typeof r?.checkpointHeight !== 'bigint') throw new Error('Could not read the current epoch from Sui. Nothing was sent; try again.');
-  return { epoch: r.epoch, height: r.checkpointHeight };
+  if (typeof r?.epoch !== 'bigint' || typeof r?.checkpointHeight !== 'bigint' || typeof r?.chainId !== 'string' || !r.chainId) throw new Error('Could not read the current epoch from Sui. Nothing was sent; try again.');
+  return { epoch: r.epoch, height: r.checkpointHeight, chain: r.chainId };
 }
 
 /** An epoch's first checkpoint and start time, or null when the node cannot say. */

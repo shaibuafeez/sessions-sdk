@@ -2,5 +2,5 @@
 export { defineApp, type App, type AppConfig, type AppOptions, type AppSession, type Funding, type OpenOptions } from './app.js';
 export { newSessionKey, sessionKeyFromSecret, deriveSessionKey } from './keys.js';
 export { proposeForApp, allowanceWithdrawal, coinsToAddressBalance, revokeAllowance, listAllowances, sameType, type AllowanceInfo, type ProposeOptions } from './allowance.js';
-export { endpoints, type Endpoints, type EndpointOptions } from './chain.js';
+export { endpoints, type Endpoints, type EndpointOptions, type Network } from './chain.js';
 export { memoryStore, type Store } from './store.js';

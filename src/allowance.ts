@@ -68,31 +68,38 @@ export interface AllowanceInfo {
   lifetimeCap: bigint | null; expiresMs: number | null;
 }
 
-/** Every allowance a funder has open on one coin, read from the caps in their wallet. */
+/** Every allowance a funder has open on one coin, read from the caps in their wallet: the caps a page at a time, then
+ *  the allowances themselves in batches of 50. A revoked allowance no longer exists and is left out. */
 export async function listAllowances(client: SuiGrpcClient, funder: string, coinType: string): Promise<AllowanceInfo[]> {
-  const out: AllowanceInfo[] = [];
+  const caps: { capId: string; id: string }[] = [];
   let cursor: string | null = null;
-  for (let page = 0; page < 20; page++) {
+  for (let page = 0; ; page++) {
+    if (page >= 2000) throw new Error('Too many allowances to read safely.');
     const r: Awaited<ReturnType<typeof client.listOwnedObjects<{ json: true }>>> = await client.listOwnedObjects({ owner: funder, type: `0x2::allowance::AllowanceCap<${balanceOf(coinType)}>`, include: { json: true }, ...(cursor ? { cursor } : {}) });
     for (const cap of r.objects) {
       const id = String(flat(cap.json)?.allowance ?? '');
-      if (!id) continue;
-      const a = await client.getObject({ objectId: id, include: { json: true } }).catch(() => null);
-      const s = a ? flat(flat(a.object.json)?.settings) : null;
-      if (!s) continue;
-      const spender = opt(s.spender), app = opt(s.app), cap_ = opt(s.lifetime_cap), exp = opt(s.expiration_timestamp_ms);
-      out.push({
-        id, capId: cap.objectId, name: String(s.name), funder: normalizeSuiAddress(String(s.funder)),
-        spender: spender ? normalizeSuiAddress(String(spender)) : null,
-        app: app ? `0x${String(app?.name ?? app).replace(/^0x/, '')}` : null,
-        lifetimeCap: cap_ != null ? BigInt(cap_) : null, expiresMs: exp != null ? Number(exp) : null,
-      });
+      if (id) caps.push({ capId: cap.objectId, id });
     }
-    if (!r.hasNextPage) return out;
-    if (!r.cursor) throw new Error('Could not finish reading the allowances.');
+    if (!r.hasNextPage) break;
+    if (!r.cursor || r.cursor === cursor) throw new Error('Could not finish reading the allowances.');
     cursor = r.cursor;
   }
-  throw new Error('Too many allowances to read safely.');
+  if (!caps.length) return [];
+  const { objects } = await client.getObjects({ objectIds: caps.map((c) => c.id), include: { json: true } });
+  const out: AllowanceInfo[] = [];
+  caps.forEach(({ capId, id }, i) => {
+    const a = objects[i];
+    const s = a && !(a instanceof Error) ? flat(flat(a.json)?.settings) : null;
+    if (!s) return;
+    const spender = opt(s.spender), app = opt(s.app), cap_ = opt(s.lifetime_cap), exp = opt(s.expiration_timestamp_ms);
+    out.push({
+      id, capId, name: String(s.name), funder: normalizeSuiAddress(String(s.funder)),
+      spender: spender ? normalizeSuiAddress(String(spender)) : null,
+      app: app ? `0x${String(app?.name ?? app).replace(/^0x/, '')}` : null,
+      lifetimeCap: cap_ != null ? BigInt(cap_) : null, expiresMs: exp != null ? Number(exp) : null,
+    });
+  });
+  return out;
 }
 
 /** True when two type names are the same type, whatever their 0x or zero padding. */
