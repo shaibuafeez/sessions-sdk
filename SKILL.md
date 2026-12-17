@@ -217,5 +217,5 @@ Things that trip people up:
 - Never write an action that takes its recipient from the session key's arguments.
 - Never print, commit or paste a session key's secret.
 - Do not publish to mainnet or move real money without the user's explicit go-ahead. Test locally first.
-- Tell the user plainly: the library is not independently audited, and its publisher can upgrade it. No app has run a real session on the mainnet library yet. Sui's window, lifetime cap, end date and revoke hold whatever a module does; the pause, the per-spend cap and which key spends hold only while the module keeps rule A2.
+- Tell the user plainly: the library is not independently audited, and its publisher can upgrade it. One test session has run on the mainnet library (approved in Slush, charged, revoked); no production app runs on it yet. Sui's window, lifetime cap, end date and revoke hold whatever a module does; the pause, the per-spend cap and which key spends hold only while the module keeps rule A2.
 - If the user wants Bitcoin Higher or Lower bets on DeepBook Predict, that already exists: `@yosuku/sessions/predict` (see the README). Do not rebuild it.
