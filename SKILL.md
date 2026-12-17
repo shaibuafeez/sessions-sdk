@@ -15,7 +15,7 @@ Source, spec and a working example: https://github.com/shaibuafeez/sessions-sdk.
 
 ## 0. Before you start
 
-1. Run `sui --version`. You need **1.82 or newer**: allowances do not exist before it, and every test fails with `UNEXPECTED_VERIFIER_ERROR` (code 2017) in `sui::funds_accumulator`. If it is older, ask the user to update (`brew upgrade sui`, or `suiup`).
+1. Run `sui --version`. You need **1.82 or newer**: allowances do not exist before it, and every test fails with `UNEXPECTED_VERIFIER_ERROR` (code 2017) in `sui::funds_accumulator`. Publishing to mainnet needs a CLI that knows mainnet's current protocol (see step 5). If it is older, ask the user to update (`brew upgrade sui`, or `suiup`).
 2. Run `node --version`. You need Node 20 or newer.
 3. Settle two things with the user before writing any Move. Ask if they did not say:
    - **The one action** the session key may take (charge a subscription, buy a coin, place an order, deposit into a vault).
@@ -121,7 +121,14 @@ const app = defineApp(
 
 ## 5. Publish (the user's step)
 
-Publishing to mainnet spends SUI from the user's own CLI wallet. **Ask before you run it.** From `move/<name>`: `sui client publish`. Put the package id into `sessions.config.json` (or your `defineApp` call). On mainnet the client already knows the library's ids (package `0x7f25fcf3e7bcb1fb3fcf535f52bb96f978e8caea5e9a741079c673c755b2c27e`, registry `0x0d80a707c5b0cc12f68d879c0248192f8071347b4ff75fadc05c9c5242a0e2bd`). It is not published on testnet; there, pass `sessions: { package, registry }` from your own publish of the library.
+Publishing to mainnet spends SUI from the user's own CLI wallet. **Ask before you run it, and say what it costs.** The starter from `init` (one module, linked to the library already on mainnet) cost about **1.05 SUI** of gas to publish on December 17, 2026, nearly all of it computation; the wallet needs about 1.2 SUI. Price it first without signing, from `move/<name>`:
+
+```bash
+sui client --client.env mainnet publish --dry-run     # shows the gas; nothing is signed
+sui client --client.env mainnet publish               # the user's go-ahead first
+```
+
+Pass `--client.env mainnet` rather than switching the user's active environment. The CLI must be new enough for mainnet's current protocol: 1.82.3 could no longer dry-run against it in December 2026, 1.86 could. If the dry run fails with a protocol or version error, ask the user to update Sui. Put the package id into `sessions.config.json` (or your `defineApp` call). On mainnet the client already knows the library's ids (package `0x7f25fcf3e7bcb1fb3fcf535f52bb96f978e8caea5e9a741079c673c755b2c27e`, registry `0x0d80a707c5b0cc12f68d879c0248192f8071347b4ff75fadc05c9c5242a0e2bd`). It is not published on testnet; there, pass `sessions: { package, registry }` from your own publish of the library.
 
 ## 6. The client
 
@@ -165,7 +172,7 @@ Things that trip people up:
 - **One action at a time per key.** `act` queues one key's calls in a process (parallel calls are fine; they run one after another) and finishes a cut-off earlier request first. Run each key in one process, or keep the key's SUI in its address balance.
 - **Networks.** `network: 'testnet'` or `'localnet'` in the config picks that network's endpoints.
 - **Gas.** The session key pays its own gas. Send its address a little SUI (0.1 SUI lasts a long time). It never holds the owner's money.
-- **Address balance.** Allowances spend the owner's address balance. `openTx` puts one window's worth there (`perWindow`, less what is already in it), in the same signature; for SUI it names the coins that pay its gas, takes the amount from them and leaves 0.1 SUI for gas. `fund: 'lifetime'` or an amount asks for more. If the wallet holds less, `openTx` refuses; ask for less or pass `ifShort: 'fund-part'`. For later windows the owner signs `app.topUpTx({ owner, upTo })`; money they deposit as coin objects needs that move before a session can spend it.
+- **Address balance.** Allowances spend the owner's address balance. `openTx` puts one window's worth there (`perWindow`, less what is already in it), in the same signature; for SUI it names the coins that pay its gas, takes the amount from them and leaves 0.1 SUI for gas. `fund: 'lifetime'` or an amount asks for more. If the wallet holds less, `openTx` refuses; ask for less or pass `ifShort: 'fund-part'`. For later windows the owner signs `app.topUpTx({ owner, upTo })`; money they deposit as coin objects needs that move before a session can spend it. Many wallets (Slush among them) can hold all their SUI in the address balance with no coin objects: then there is nothing to move, `openTx` needs nothing more when that balance covers the window, and `topUpTx` says "The wallet has none of this coin to put in". That is not an error to work around.
 - **Your own actions in a bigger transaction:** `app.call(tx, session, fn, amount, extra)` adds the action to a transaction you build yourself; then `app.execute(tx, key)`.
 - **The owner is yours to keep.** `act` always takes `owner`. Anyone can name any key in an approval (it only ever spends the namer's money), so a lookup by key can turn ambiguous at any time. Save the owner when they approve; `ownerOf(agent)` finds it once and refuses to guess between two.
 
@@ -204,6 +211,7 @@ Things that trip people up:
 | "Pass a requestId" | `act` was called without one. Name the action (an order id) and reuse it on a retry |
 | "This requestId belongs to a different action" | The id was used before for another function, amount or extra arguments. Nothing was sent |
 | "is not on chain, and Sui would not take its signed copy again" | An earlier try was cut off and can no longer run as signed (the key's gas coin was spent outside `act` since). Check its digest on chain before sending it under a new id |
+| "The wallet has none of this coin to put in" | `topUpTx` found no coin objects of that coin. The money may already be in the address balance (check `funding()`), or the wallet holds none |
 | "This needs ... in the address balance, but the wallet can put in ..." | `openTx` or `topUpTx` found less than it asks for. Ask for less (`fund`, `perWindow`), add funds, or pass `ifShort: 'fund-part'` |
 | "never reached Sui, and it was signed to run only until epoch ..." | A cut-off request expired before it landed. Nothing was spent by it; the id stays closed. Use a new id to act now |
 | "is not on chain and was signed to run only until epoch ... It is closed for good from epoch ..." | It can no longer run, but the answer is final only an epoch later. Do not act again under a new id before then |
