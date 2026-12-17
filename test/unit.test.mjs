@@ -142,6 +142,12 @@ test('your own app: config is checked and owner controls build offline', async (
   const act = new Transaction(); app.call(act, s, 'charge', 10n);
   assert.deepEqual(calls(act), ['subscription::charge']);
   assert.throws(() => app.call(new Transaction(), s, 'bad name', 1n), /function name/);
+  // After an upgrade, the library's own calls go to its newest version; its types keep the first version's address.
+  const N = '0x' + '3'.repeat(64);
+  const up = defineApp({ ...cfg, sessions: { package: P, registry: R, publishedAt: N } });
+  assert.equal(up.manageTx(s, 'pause').getData().commands[0].MoveCall.package, N);
+  assert.equal(app.manageTx(s, 'pause').getData().commands[0].MoveCall.package, P);
+  assert.throws(() => defineApp({ ...cfg, sessions: { package: P, registry: R, publishedAt: 'nope' } }), /sessions.publishedAt is not a Sui id/);
   const { key, secret } = newSessionKey();
   assert.equal(sessionKeyFromSecret(secret).toSuiAddress(), key.toSuiAddress());
   const m = crypto.getRandomValues(new Uint8Array(32));

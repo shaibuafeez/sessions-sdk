@@ -12,8 +12,9 @@ import { WEEK_MS } from './constants.js';
 import { absent, catchingUp, endpoints, epochStart, flat, tip, unknownHistory, type EndpointOptions, type Endpoints } from './chain.js';
 import { memoryStore, type Store } from './store.js';
 
-/** Where the yosuku_sessions library is published. Filled in per network as it ships; until then pass `sessions`. */
-export const DEPLOYMENTS: Record<string, { package: string; registry: string } | null> = { mainnet: { package: '0x7f25fcf3e7bcb1fb3fcf535f52bb96f978e8caea5e9a741079c673c755b2c27e', registry: '0x0d80a707c5b0cc12f68d879c0248192f8071347b4ff75fadc05c9c5242a0e2bd' }, testnet: null };
+/** Where the yosuku_sessions library is published. Filled in per network as it ships; until then pass `sessions`.
+ *  `package` is the first version (types keep it); `publishedAt` the newest (calls go there), set by an upgrade. */
+export const DEPLOYMENTS: Record<string, { package: string; registry: string; publishedAt?: string } | null> = { mainnet: { package: '0x7f25fcf3e7bcb1fb3fcf535f52bb96f978e8caea5e9a741079c673c755b2c27e', registry: '0x0d80a707c5b0cc12f68d879c0248192f8071347b4ff75fadc05c9c5242a0e2bd' }, testnet: null };
 
 export interface AppConfig {
   /** Your published package. */
@@ -28,8 +29,9 @@ export interface AppConfig {
   openFunction?: string;
   /** Default 'mainnet'. */
   network?: 'mainnet' | 'testnet' | 'localnet';
-  /** The yosuku_sessions library, when it is not the network's published one (a local network, your own copy). */
-  sessions?: { package: string; registry: string };
+  /** The yosuku_sessions library, when it is not the network's published one (a local network, your own copy).
+   *  publishedAt: its newest version after an upgrade, where calls go; types keep `package`. Default: `package`. */
+  sessions?: { package: string; registry: string; publishedAt?: string };
 }
 
 const pascal = (m: string) => m.split('_').filter(Boolean).map((w) => w[0].toUpperCase() + w.slice(1)).join('');
@@ -162,7 +164,7 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
   const network = config.network ?? 'mainnet';
   const sessionsAt = config.sessions ?? DEPLOYMENTS[network];
   if (!sessionsAt) throw new Error(`The sessions library has no published address on ${network} yet. Pass sessions: { package, registry }.`);
-  for (const [k, v] of Object.entries({ package: config.package, 'sessions.package': sessionsAt.package, 'sessions.registry': sessionsAt.registry })) {
+  for (const [k, v] of Object.entries({ package: config.package, 'sessions.package': sessionsAt.package, 'sessions.registry': sessionsAt.registry, 'sessions.publishedAt': sessionsAt.publishedAt ?? sessionsAt.package })) {
     if (!/^0x[0-9a-fA-F]{1,64}$/.test(v)) throw new Error(`${k} is not a Sui id.`);
   }
   if (!/^[a-z][a-z0-9_]*$/.test(config.module)) throw new Error('module must be a Move module name, like subscription.');
@@ -171,7 +173,8 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
   const net = endpoints(options);
   const store = options.store ?? memoryStore();
   const sessionsPackage = normalizeSuiAddress(sessionsAt.package);
-  const lib = (name: string) => `${sessionsPackage}::session::${name}`;
+  // Calls run the newest version, so its version checks apply; types are named by the first version, as Sui keeps them.
+  const lib = (name: string) => `${normalizeSuiAddress(sessionsAt.publishedAt ?? sessionsAt.package)}::session::${name}`;
   const mine = (name: string) => `${config.package}::${config.module}::${name}`;
   const { coinType } = config;
   const app = `${normalizeSuiAddress(config.package)}::${config.module}::${config.appType ?? pascal(config.module)}`;

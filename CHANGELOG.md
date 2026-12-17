@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.5.0 (not released: waits on the library upgrade)
+
+- **The library gets a version floor (Move, version 2).** Sui keeps every published version of a package callable, and
+  an app keeps calling the version it was built against, so a fault found in the library could stay live in old apps.
+  Now the Registry and every Session carry the oldest version allowed to touch them. A later upgrade that retires a
+  faulty version raises that floor in its code; every object it touches, or that anyone passes to `migrate` /
+  `migrate_registry`, then refuses the older code with `ERetired` (12). Nothing is retired by version 2 itself, so no
+  object changes until a later version asks for it.
+- **The limit:** version 1 was published before floors existed and does not read them. It keeps working on every
+  object. Only version 2 and later can be retired.
+- **The SDK calls the newest version.** `DEPLOYMENTS` and `sessions` take `publishedAt`, where the library's calls go;
+  types keep the first version's address, as Sui keeps them. Without it, calls go to `package` as before.
+- `scripts/upgrade.sh <net> --check` builds, simulates and prices the upgrade without signing; without `--check` it
+  signs with `sui keytool sign` (offline) and records the new version in `deployments/`, `Published.toml` and
+  `src/app.ts`.
+
 ## 0.4.2
 
 The last open item on the path that decides whether money moved, found in review of 0.4.1.

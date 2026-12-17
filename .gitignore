@@ -6,3 +6,4 @@ dist
 .localnet
 move/*/build
 .scaffold-test*
+.upgrade.*/

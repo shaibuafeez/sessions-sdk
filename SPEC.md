@@ -106,5 +106,5 @@ Draft. The library and one example app pass their Move tests and an end-to-end r
 
 Known limits:
 
-- The library's shared objects carry no version yet. If a bug were found in `spend`, apps built against the published version would keep calling it, and the library could not retire it. A future version should add a version check that an upgrade can raise.
+- Version 2 of the library gives its shared objects a floor: the oldest version allowed to touch them. An upgrade that retires a faulty version raises the floor in its code, and every object that code touches (or that anyone migrates with `migrate`) then refuses the older version. Version 1 was published before floors existed and does not read them, so it keeps working on any object; only version 2 and later can be retired.
 - Whoever holds the library's upgrade key can change its code, and Sui lets any transaction run an app on a newer version of a library it depends on. Every spend hands the library the app's permit, so a hostile upgrade is not ruled out from moving money. Sui's hard limits (1, 2, 3 and 5 above) still bound it. The library is published on Sui mainnet (package `0x7f25fcf3e7bcb1fb3fcf535f52bb96f978e8caea5e9a741079c673c755b2c27e`), upgradeable by its publisher. No app has run a real session on it yet and it has not had an independent audit.

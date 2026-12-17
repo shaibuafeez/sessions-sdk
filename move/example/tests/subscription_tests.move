@@ -258,3 +258,74 @@ fun a_session_is_for_one_coin() {
     ts::return_shared(s);
     finish(sc, clock);
 }
+
+// === Versions ===
+
+#[test]
+fun a_session_starts_open_to_every_version() {
+    let (mut sc, clock) = begin();
+    subscribe(&mut sc, &clock);
+    charge_by(&mut sc, &clock, BILLER, 1_000_000);
+    sc.next_tx(STRANGER);
+    let mut s = newest<Session<Subscription>>(&sc);
+    let mut reg = sc.take_shared<Registry>();
+    assert!(session::version() == 2 && s.floor() == 1 && session::registry_floor(&reg) == 1);
+    // Anyone may apply this version's floor; it changes nothing until an upgrade raises it.
+    session::migrate(&mut s);
+    session::migrate_registry(&mut reg);
+    assert!(s.floor() == 1 && session::registry_floor(&reg) == 1);
+    ts::return_shared(reg);
+    ts::return_shared(s);
+    finish(sc, clock);
+}
+
+#[test, expected_failure(abort_code = 12, location = yosuku_sessions::session)]
+fun a_retired_version_cannot_spend() {
+    let (mut sc, clock) = begin();
+    subscribe(&mut sc, &clock);
+    // A later upgrade retires this version (floor 3) and touches the session.
+    sc.next_tx(STRANGER);
+    let mut s = newest<Session<Subscription>>(&sc);
+    session::raise_floor_for_testing(&mut s, 3);
+    assert!(s.floor() == 3);
+    ts::return_shared(s);
+    charge_by(&mut sc, &clock, BILLER, 1_000_000);
+    finish(sc, clock);
+}
+
+#[test, expected_failure(abort_code = 12, location = yosuku_sessions::session)]
+fun a_retired_version_cannot_open() {
+    let (mut sc, clock) = begin();
+    sc.next_tx(STRANGER);
+    let mut reg = sc.take_shared<Registry>();
+    session::raise_registry_floor_for_testing(&mut reg, 3);
+    ts::return_shared(reg);
+    subscribe(&mut sc, &clock);
+    finish(sc, clock);
+}
+
+#[test, expected_failure(abort_code = 12, location = yosuku_sessions::session)]
+fun a_retired_version_cannot_pause() {
+    let (mut sc, clock) = begin();
+    subscribe(&mut sc, &clock);
+    sc.next_tx(OWNER);
+    let mut s = newest<Session<Subscription>>(&sc);
+    session::raise_floor_for_testing(&mut s, 3);
+    session::pause(&mut s, sc.ctx());
+    ts::return_shared(s);
+    finish(sc, clock);
+}
+
+#[test]
+fun the_floor_never_falls() {
+    let (mut sc, clock) = begin();
+    subscribe(&mut sc, &clock);
+    sc.next_tx(STRANGER);
+    let mut s = newest<Session<Subscription>>(&sc);
+    session::raise_floor_for_testing(&mut s, 2);
+    session::migrate(&mut s);   // this version's floor is 1: lower, so nothing changes
+    assert!(s.floor() == 2);
+    ts::return_shared(s);
+    charge_by(&mut sc, &clock, BILLER, 1_000_000);   // floor 2 still lets version 2 spend
+    finish(sc, clock);
+}

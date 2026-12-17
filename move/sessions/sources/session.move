@@ -46,6 +46,13 @@ const EBadAgent: u64 = 8;
 const EZero: u64 = 9;
 const ENameTaken: u64 = 10;
 const EWrongCoin: u64 = 11;
+const ERetired: u64 = 12;
+
+/// This code's version. The first version was published without one and counts as 1.
+const VERSION: u64 = 2;
+/// The oldest version still allowed to touch an object this code touches. An upgrade that retires a faulty version
+/// raises it, and from then on every object it touches refuses the older code. Nothing is retired yet.
+const MIN_VERSION: u64 = 1;
 
 /// Every owner's sessions, so a wallet or an app can list them without an indexer.
 public struct Registry has key {
@@ -69,6 +76,8 @@ public struct Session<phantom A> has key {
 }
 
 public struct NameKey has copy, drop, store { owner: address, name: String }
+/// On a shared object: the oldest version allowed to touch it. Absent means 1, so every version may.
+public struct FloorKey has copy, drop, store {}
 
 public struct Opened has copy, drop { session: ID, owner: address, agent: address, app: TypeName, coin: TypeName, max_spend: u64, expires_ms: u64 }
 public struct Spent has copy, drop { session: ID, owner: address, agent: address, app: TypeName, amount: u64 }
@@ -77,6 +86,37 @@ public struct Changed has copy, drop { session: ID, paused: bool, max_spend: u64
 fun init(ctx: &mut TxContext) {
     transfer::share_object(Registry { id: object::new(ctx), by_owner: table::new(ctx) });
 }
+
+// === Versions ===
+// Sui keeps every published version of a package callable, and an app keeps calling the version it was built
+// against. So a fault found in this library could stay live in old apps. Each shared object therefore carries a
+// floor: the oldest version allowed to touch it. Code below the floor stops at once with ERetired.
+//
+// The floor only rises, and only to the MIN_VERSION of code the package owner has published, so anyone may apply it
+// (`migrate`), and every call of this code applies it to the objects it touches. Version 1 was published before
+// floors existed and does not read them; it still runs as it did.
+
+fun floor_of(id: &UID): u64 { if (df::exists(id, FloorKey {})) *df::borrow(id, FloorKey {}) else 1 }
+
+fun raise(id: &mut UID, min: u64) {
+    assert!(VERSION >= floor_of(id), ERetired);
+    if (floor_of(id) < min) {
+        if (df::exists(id, FloorKey {})) *df::borrow_mut(id, FloorKey {}) = min
+        else df::add(id, FloorKey {}, min);
+    }
+}
+
+fun gate(id: &mut UID) { raise(id, MIN_VERSION) }
+
+/// Apply this version's floor to the registry. Anyone may: the floor is the package owner's, not the caller's.
+public fun migrate_registry(registry: &mut Registry) { gate(&mut registry.id) }
+
+/// Apply this version's floor to a session. Anyone may.
+public fun migrate<A>(session: &mut Session<A>) { gate(&mut session.id) }
+
+public fun version(): u64 { VERSION }
+public fun registry_floor(registry: &Registry): u64 { floor_of(&registry.id) }
+public fun floor<A>(session: &Session<A>): u64 { floor_of(&session.id) }
 
 // === Open ===
 
@@ -92,6 +132,7 @@ public fun open<C, A>(
     clock: &Clock,
     ctx: &mut TxContext,
 ): Session<A> {
+    gate(&mut registry.id);
     let owner = ctx.sender();
     let (agent, expires_ms, name) = {
         let s = proposal.settings();
@@ -110,10 +151,11 @@ public fun open<C, A>(
     df::add(&mut registry.id, key, true);
     allowance::issue<Balance<C>, A>(proposal, allowance::settings_permit(permit), ctx);
 
-    let session = Session<A> {
+    let mut session = Session<A> {
         id: object::new(ctx), owner, agent, coin: type_name::with_defining_ids<C>(), max_spend, expires_ms,
         paused: false, allowance_name: name, spends: 0, total_spent: 0,
     };
+    gate(&mut session.id);
     let id = object::id(&session);
     if (registry.by_owner.contains(owner)) registry.by_owner.borrow_mut(owner).push_back(id)
     else registry.by_owner.add(owner, vector[id]);
@@ -136,6 +178,7 @@ public fun spend<C, A>(
     clock: &Clock,
     ctx: &TxContext,
 ): Balance<C> {
+    gate(&mut session.id);
     assert!(ctx.sender() == session.agent, ENotAgent);
     assert!(!session.paused, EPaused);
     assert!(type_name::with_defining_ids<C>() == session.coin, EWrongCoin);
@@ -157,18 +200,21 @@ public fun spend<C, A>(
 // To end a session for good the owner revokes its allowance (`sui::allowance::revoke`), which needs no app.
 
 public fun pause<A>(session: &mut Session<A>, ctx: &TxContext) {
+    gate(&mut session.id);
     assert!(ctx.sender() == session.owner, ENotOwner);
     session.paused = true;
     event::emit(Changed { session: object::id(session), paused: true, max_spend: session.max_spend });
 }
 
 public fun resume<A>(session: &mut Session<A>, ctx: &TxContext) {
+    gate(&mut session.id);
     assert!(ctx.sender() == session.owner, ENotOwner);
     session.paused = false;
     event::emit(Changed { session: object::id(session), paused: false, max_spend: session.max_spend });
 }
 
 public fun set_max_spend<A>(session: &mut Session<A>, max_spend: u64, ctx: &TxContext) {
+    gate(&mut session.id);
     assert!(ctx.sender() == session.owner, ENotOwner);
     assert!(max_spend > 0, EZero);
     session.max_spend = max_spend;
@@ -179,7 +225,7 @@ public fun set_max_spend<A>(session: &mut Session<A>, max_spend: u64, ctx: &TxCo
 
 /// Your module's own state for a session (a payee, a strategy, a position) hangs off its id as dynamic fields.
 public fun uid<A>(session: &Session<A>): &UID { &session.id }
-public fun uid_mut<A>(session: &mut Session<A>, _: Permit<A>): &mut UID { &mut session.id }
+public fun uid_mut<A>(session: &mut Session<A>, _: Permit<A>): &mut UID { gate(&mut session.id); &mut session.id }
 
 // === Views ===
 
@@ -198,3 +244,9 @@ public fun sessions_of(registry: &Registry, owner: address): vector<ID> {
 
 #[test_only]
 public fun init_for_testing(ctx: &mut TxContext) { init(ctx) }
+
+/// Stands in for a later upgrade whose MIN_VERSION is `min`.
+#[test_only]
+public fun raise_floor_for_testing<A>(session: &mut Session<A>, min: u64) { raise(&mut session.id, min) }
+#[test_only]
+public fun raise_registry_floor_for_testing(registry: &mut Registry, min: u64) { raise(&mut registry.id, min) }
