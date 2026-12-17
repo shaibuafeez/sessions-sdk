@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.6.1
+
+Two items from a review of 0.6.0.
+
+- **A key approved again stayed stuck until the process restarted.** `act()` remembers each key's live session and read
+  it again only after a chain refusal. A revoked session's allowance is deleted, which fails earlier, while building,
+  so the old session was never dropped: every later charge failed with "Object ... not found", and right after a
+  revoke the message was that instead of "no live session". Now anything that stops a request before it is signed
+  (a refusal, a build or simulation error, the client's own cap check) forgets the remembered session and reads it
+  again once. After a revoke the key gets "This key has no live session with that wallet"; approved again, it charges
+  at once.
+- **A lost answer now says the charge may still run.** Since 0.6.0 a request that was cut off is sent before that key's
+  next one, so a "socket hang up" from `act()` could be followed by the charge landing. The error now reads "No answer
+  from Sui for this request (<digest>): <reason>. It is signed and recorded, so it may still run ... Do not report it
+  as failed or charge again under a new id; retry with the same requestId to get its result." `execute()` without a
+  request id says the same with the digest to check.
+
 ## 0.6.0
 
 Fixes from an outside review of 0.5.0, each reproduced on a local Sui network first and now in `npm run test:local`.

@@ -150,6 +150,7 @@ const approval = await app.openTx({
 // It simulates first; a refusal signs nothing. requestId is required: name the action (an order id) and reuse it on a
 // retry. A retry of a cut-off attempt finds it on chain, or sends the same signed transaction again; never twice.
 // Signed requests expire after the next epoch. Any `extra` must build the same arguments every time (no clock, no random).
+// "No answer from Sui" is not a failure: the request may still run. Retry with the same requestId; never a new id.
 const digest = await app.act({ signer: key, owner, fn: 'act', amount: 5_000_000n, requestId: 'order-0001' });
 
 // Reading and the owner's controls (owner-signed, in their wallet):
@@ -195,6 +196,7 @@ Things that trip people up:
 | `UNEXPECTED_VERIFIER_ERROR` in `sui::funds_accumulator` | The Sui CLI is older than 1.82 |
 | "Refused by the chain's own simulation; nothing was signed: ..." | The chain said no before anything was signed. The words after the colon say why, then the chain's code: "the session is paused (abort code: 3, in session::spend)", "over this window's limit ... (sui::allowance::EExceedsRateLimit, ...)", "the signer is not this allowance's spender", "the address balance holds less than this needs" |
 | "Could not build the transaction; nothing was signed" | Not a refusal by the chain: a network or input problem while building. Nothing was sent |
+| "No answer from Sui for this request (...). It is signed and recorded, so it may still run" | NOT a failure. It may run on a retry with the same requestId or before this key's next request. Never report it as failed or charge again under a new id; retry with the same id to get the result |
 | "This key's earlier request (...) was cut off and could not be finished just now" | `act` tried to finish this key's earlier request first and could not reach Sui. It may still run and holds the key's gas coin. Try again in a moment |
 | "must be a bigint in the coin's smallest unit" | An amount was a plain number or a string. Write `5_000_000n` |
 | "action is 'pause', 'resume', 'revoke' or { maxSpend }" / "No session to manage" | A typo in `manageTx`, or `session()` returned null. Nothing was built |

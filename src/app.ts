@@ -189,8 +189,10 @@ export function why(error: any): string {
   if (mod === 'allowance' && name) return `${ALLOWANCE_ABORTS[name] ?? name} (sui::allowance::${name}, ${where})`;
   return raw.slice(0, 300);
 }
-/** Refused before anything was signed. `act` reads the session again once when this happens with a remembered one. */
-class Refused extends Error { readonly refused = true; }
+/** Stopped before anything was signed. `act` then forgets the session it remembered and reads it again once. */
+class Unsigned extends Error { readonly unsigned = true; }
+/** Refused by the chain's own checks, before anything was signed. */
+class Refused extends Unsigned { readonly refused = true; }
 const refusedBy = (error: any) => new Refused(`Refused by the chain's own simulation; nothing was signed: ${why(error)}`);
 
 /** What makes two actions the same: the function, the amount and your extra arguments, as they land in a
@@ -433,7 +435,13 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
   /** Send signed bytes and record the result. Sending the same bytes twice runs them once: Sui keys a transaction
    *  by its digest. */
   const send = async (bytes: Uint8Array, signature: string, rec?: Rec): Promise<string> => {
-    const res = await net.client.executeTransaction({ transaction: bytes, signatures: [signature], include: { effects: true } });
+    const res = await net.client.executeTransaction({ transaction: bytes, signatures: [signature], include: { effects: true } }).catch(async (e) => {
+      // Signed and possibly delivered: whether it ran is unknown, so it must never be reported as failed.
+      const why = String((e as Error)?.message ?? e).slice(0, 200), digest = await Transaction.from(bytes).getDigest();
+      throw new Error(rec
+        ? `No answer from Sui for this request (${digest}): ${why}. It is signed and recorded, so it may still run: it is sent again when you retry with the same requestId, and before this key's next request. Do not report it as failed or charge again under a new id; retry with the same requestId to get its result.`
+        : `No answer from Sui for this transaction (${digest}): ${why}. It may still run. Check that digest on chain before sending anything again.`);
+    });
     if (res.$kind === 'FailedTransaction') {
       // It ran and failed on chain: nothing was spent, so the same request may be tried again.
       if (rec) await store.delete(rec.key);
@@ -477,6 +485,7 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
       catch (e) {
         const m = String((e as Error)?.message ?? e);
         if (/failed on chain/.test(m)) return null;
+        if (/^No answer from Sui/.test(m)) throw e;
         throw new Error(`This request (${p.digest}) is not on chain, and Sui would not take its signed copy again: ${m.slice(0, 200)}. If the key has sent other transactions since, it can never run. Check the chain before sending it under a new id.`);
       }
     }
@@ -501,9 +510,11 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
     catch (e: any) {
       // The chain's own checks: Move aborts, and the input checks it runs before any Move (allowance spender, funds).
       if (e?.name === 'SimulationError' || e?.executionError || /Error checking transaction input objects|Insufficient address balance/.test(String(e?.message))) throw refusedBy(e.executionError ?? e);
-      throw new Error(`Could not build the transaction; nothing was signed: ${String(e?.message ?? e).slice(0, 300)}`);
+      throw new Unsigned(`Could not build the transaction; nothing was signed: ${String(e?.message ?? e).slice(0, 300)}`);
     }
-    const sim = await net.client.simulateTransaction({ transaction: bytes, checksEnabled: true, include: { effects: true } });
+    let sim: Awaited<ReturnType<typeof net.client.simulateTransaction>>;
+    try { sim = await net.client.simulateTransaction({ transaction: bytes, checksEnabled: true, include: { effects: true } }); }
+    catch (e: any) { throw new Unsigned(`Could not simulate the transaction; nothing was signed: ${String(e?.message ?? e).slice(0, 300)}`); }
     const done = sim.Transaction ?? sim.FailedTransaction;
     if (!done.status.success) throw refusedBy(done.status.error);
     const { signature } = await signer.signTransaction(bytes);
@@ -579,19 +590,24 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
         const noLive = () => new Error('This key has no live session with that wallet: it was never approved, or it is paused, expired or revoked.');
         const build = (s: AppSession) => { const tx = new Transaction(); tx.setSender(agent); call(tx, s, fn, amount, extra); return tx; };
         const k = `${me}:${agent}`;
+        // Anything that stops a request before it is signed (a refusal, a cap check here, a deleted allowance) may
+        // come from a session that changed since: forget it and read it again once.
+        const attempt = async (s: AppSession) => {
+          let tx: Transaction;
+          try { tx = build(s); } catch (e) { throw new Unsigned((e as Error)?.message ?? String(e)); }
+          return run(tx, signer, rec);
+        };
         let s = known.get(k);
         const remembered = !!s && s.expiresMs > Date.now();
         if (!remembered) { s = (await live(me, agent)) ?? undefined; if (!s) throw noLive(); known.set(k, s); }
-        try { return await run(build(s!), signer, rec); }
+        try { return await attempt(s!); }
         catch (e) {
-          // A remembered session may have changed since (paused, revoked, a new cap or a new session): read it again once.
-          const stale = e instanceof Refused || /^This session (can spend at most|was revoked)/.test(String((e as Error)?.message));
-          if (!remembered || !stale) throw e;
           known.delete(k);
+          if (!remembered || !(e instanceof Unsigned)) throw e;
           const fresh = await live(me, agent);
           if (!fresh) throw noLive();
           known.set(k, fresh);
-          return run(build(fresh), signer, rec);
+          return attempt(fresh);
         }
       });
     },

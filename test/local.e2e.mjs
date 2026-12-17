@@ -198,7 +198,7 @@ async function shopWithKey(a = app, { keyFunds = 'coin', who = owner, perWindow 
   const cutApp = defineApp({ package: pkg, module: 'subscription', coinType: SUI, network: 'localnet', sessions: { package: pkg, registry } }, { client: flaky, store: memoryStore() });
   const { payee, pay } = await shopWithKey(cutApp);
   drop = true;
-  await assert.rejects(pay(ONE / 10n, 'order-A-0001'), /socket hang up/);
+  await assert.rejects(pay(ONE / 10n, 'order-A-0001'), /No answer from Sui .*socket hang up.*may still run.*Do not report it as failed/);
   const b = await pay(ONE / 10n, 'order-B-0001');
   const a = await pay(ONE / 10n, 'order-A-0001');
   assert.notEqual(a, b);
@@ -231,6 +231,19 @@ async function shopWithKey(a = app, { keyFunds = 'coin', who = owner, perWindow 
   assert.equal(after.addr, 2n * ONE);
   assert.ok(after.coins > 10n * ONE, `coins left: ${after.coins}`);
   step('a SUI top-up moves exactly what it says when the address balance already holds SUI');
+}
+{
+  // Found in review 7: act() remembers the live session. Revoked and approved again, the same key must charge at once
+  // in the same process, and right after a revoke it says so, as 0.5.0 did.
+  const { key, payee, pay } = await shopWithKey();
+  await pay(ONE / 10n, 'again-000001');
+  const s = await app.session(owner.toSuiAddress(), key.toSuiAddress());
+  await send(app.manageTx(s, 'revoke'), owner);
+  await assert.rejects(pay(ONE / 10n, 'again-000002'), /This key has no live session with that wallet/);
+  await send(await app.openTx({ owner: owner.toSuiAddress(), agent: key.toSuiAddress(), maxSpend: ONE, perWindow: 10n * ONE, days: 7, fund: 10n * ONE, ifShort: 'fund-part', extra: (t) => [t.pure.address(payee)] }), owner);
+  for (const id of ['again-000003', 'again-000004']) await pay(ONE / 10n, id);
+  assert.equal(await balance(payee), 3n * ONE / 10n);
+  step('revoked, then approved again: the same key charges in the same process; in between it says there is no live session');
 }
 {
   // Finding the session: a few reads whatever the number of sessions, then none for the next charge.
