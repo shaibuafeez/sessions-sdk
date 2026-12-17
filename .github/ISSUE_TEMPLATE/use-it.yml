@@ -1,0 +1,17 @@
+name: Use it in my app
+description: You want sessions in your Sui app, or you have a question about how.
+labels: [question]
+body:
+  - type: textarea
+    id: app
+    attributes:
+      label: Your app
+      description: What it does, and what a session key should be allowed to do for a person (pay a subscription, place orders, play a game...).
+    validations:
+      required: true
+  - type: textarea
+    id: question
+    attributes:
+      label: What you need
+    validations:
+      required: true

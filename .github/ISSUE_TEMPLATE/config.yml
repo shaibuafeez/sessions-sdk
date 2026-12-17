@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security problem privately
+    url: https://github.com/shaibuafeez/sessions-sdk/security/advisories/new
+    about: A way to spend outside a limit, or to act twice. Only the maintainers see it.

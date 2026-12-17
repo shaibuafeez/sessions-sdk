@@ -201,7 +201,7 @@ Any other agent: tell it to read `https://github.com/shaibuafeez/sessions-sdk/bl
 
 ## What is proven, and what is not
 
-- **Move:** 16 tests (`move/example`): each limit, the wrong key, the wrong allowance, the wrong coin, pause, and that the money ends with the payee and none with the session key.
+- **Move:** 21 tests (`move/example`): each limit, the wrong key, the wrong allowance, the wrong coin, pause, the version floor, and that the money ends with the payee and none with the session key.
 - **End to end on a local Sui network** (`npm run test:local`): publish, approve (moving exactly what the session can spend), charge, a retried request that charges once, every limit refused by the chain, pause, resume, lower the cap, revoke, with exact balances.
 - **The starter:** an app made by `init` passes its own Move tests unchanged.
 - **On Sui mainnet:** the library is published at `0x7f25fcf3e7bcb1fb3fcf535f52bb96f978e8caea5e9a741079c673c755b2c27e` (registry `0x0d80a707c5b0cc12f68d879c0248192f8071347b4ff75fadc05c9c5242a0e2bd`), and its current version 2 at `0xa0bbbc406301f2a9d0dcd924cd5bd131da6c74be8b3a9be43cf1de76c9eec26d`. The client knows these ids and calls the current version.
@@ -280,12 +280,12 @@ The library is not published on testnet yet. Publish your own copy and pass <cod
 <details id="is-it-audited">
 <summary><b>Is it audited?</b></summary>
 <br>
-Not yet. The Move library has 16 tests and a full end-to-end run, but no independent audit, and its publisher can upgrade it. Weigh that before you put large amounts behind it.
+Not yet. The Move library has 21 tests and a full end-to-end run, but no independent audit, and its publisher can upgrade it. Weigh that before you put large amounts behind it.
 </details>
 
 ## Contributing
 
-Issues and pull requests are welcome. Before you open one, run `npm test` and the Move tests (`cd move/example && sui move test`). If you find a way to spend outside a limit, please don't post it in a public issue: [report it privately](https://github.com/shaibuafeez/sessions-sdk/security/advisories/new) instead.
+Issues and pull requests are welcome: [CONTRIBUTING.md](CONTRIBUTING.md) has the setup, where things live and the rules for changing the Move library. Building an app on it? Open a "Use it in my app" issue and we'll help. If you find a way to spend outside a limit, please don't post it in a public issue: [report it privately](SECURITY.md) instead.
 
 ## Licence
 
