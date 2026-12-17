@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.2
+
+Docs only; the code is 0.6.1's.
+
+- **One real session has run on the mainnet library** (December 17, 2026): a test app made by `init`, approved in Slush,
+  topped up, charged 0.01 SUI by its key, revoked. Slush signed the gas coins the SDK named and nothing was swept.
+- **SKILL.md, from that run:** build commands that work whatever the CLI's active environment is (local and mainnet),
+  what a mainnet publish costs (about 1.05 SUI) and how to price it with `--dry-run`, publishing from a browser wallet,
+  a working dApp Kit 1.1 + gRPC + Slush snippet, the request id format, retries that move no money, payees and storage
+  rebates landing in the address balance, wallets with no coin objects, and real mainnet gas costs.
+
 ## 0.6.1
 
 Two items from a review of 0.6.0.
