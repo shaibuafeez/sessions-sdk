@@ -196,6 +196,9 @@ Things that trip people up:
 | "is not on chain, and Sui would not take its signed copy again" | An earlier try was cut off and can no longer run as signed (usually the key has sent other transactions since). Check its digest on chain before sending it under a new id |
 | "This needs ... in the address balance, but the wallet can put in ..." | `openTx` or `topUpTx` found less than it asks for. Ask for less (`fund`, `perWindow`), add funds, or pass `ifShort: 'fund-part'` |
 | "never reached Sui, and it was signed to run only until epoch ..." | A cut-off request expired before it landed. Nothing was spent by it; the id stays closed. Use a new id to act now |
+| "is not on chain and was signed to run only until epoch ... It is closed for good from epoch ..." | It can no longer run, but the answer is final only an epoch later. Do not act again under a new id before then |
+| "no longer keeps transactions from when it was signed" | The node that answered has pruned that history, so it cannot tell. Pass a full-history node (`grpcUrl` or `client`) |
+| "One Sui node has this request ... and another does not yet" | Two nodes disagree for a moment. Try again shortly; nothing was sent |
 | "extra built different arguments on a second call" | `extra` reads a clock or a random value. Build the same arguments every time |
 
 ## Hard rules for you

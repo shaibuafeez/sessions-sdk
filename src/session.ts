@@ -5,7 +5,7 @@ import { bcs } from '@mysten/sui/bcs';
 import { isValidSuiAddress, normalizeSuiAddress } from '@mysten/sui/utils';
 import { allowanceWithdrawal } from './allowance.js';
 import { BET_GAS, BS_SVI, BS_VALUES, BTC_MARKET_TYPE, CONFIG, DESK, HOUSE_BUILDER, HOUSE_BUILDER_FEE, MAX_BUILDER_FEE, ORACLES, PYTH, SESSION_BET_PACKAGE, SESSION_PACKAGE, SESSION_TYPE_PACKAGE, SWEEP_GAS, USDC, VENUE_ORDERS, VENUE_PREDICT } from './constants.js';
-import { createdEvents, endpoints, micro, pickOwner, type EndpointOptions, type Endpoints } from './chain.js';
+import { absent, catchingUp, checkpointBy, createdEvents, DAY_MS, endpoints, micro, pickOwner, tip, unknownHistory, type EndpointOptions, type Endpoints } from './chain.js';
 import { pinGas, Refused, sponsorDryRun, sponsorSubmit, station } from './gas.js';
 import { checkLimits, readSessions, type Limits, type SessionInfo } from './owner.js';
 import { checkQuote, fetchQuote, NotOpen, payoutWords, type Quote, type Round, type Side } from './quote.js';
@@ -126,14 +126,6 @@ export class Session {
     }
   }
 
-  /** Sui's own time (the shared clock, 0x6), for deciding whether a round has closed. Unknown is not "closed". */
-  private async chainMs(): Promise<number> {
-    let ms = NaN;
-    try { ms = Number(((await this.net.client.getObject({ objectId: '0x6', include: { json: true } })).object.json as { timestamp_ms?: string | number } | null)?.timestamp_ms); }
-    catch { /* below */ }
-    if (!Number.isFinite(ms) || ms <= 0) throw new Error('Could not read the time from Sui. Nothing was sent; try again.');
-    return ms;
-  }
   private async need(): Promise<string> {
     const owner = await this.owner();
     if (!owner) throw new Error('Nobody has approved this session yet. Send them approvalLink() first.');
@@ -198,28 +190,34 @@ export class Session {
       await this.store.put(`pending/${this.address}`, [...pending, { plan: t.sessionId, queue: t.queueId, record: String(r.record), closesAtMs: Date.parse(t.closesAt) }].slice(-200)).catch(() => {});
       return receipt;
     };
-    const closed = (p: { digest: string; terms: Terms }) => new Error(`This bet (${p.digest}) never reached Sui, and its round closed at ${new Date(p.terms.closesAt).toISOString().slice(11, 16)} UTC, so it can no longer be placed. Nothing was spent by it. To bet now, use a new requestId.`);
+    const hhmm = (iso: string) => new Date(iso).toISOString().slice(11, 16);
+    const closed = (p: { digest: string; terms: Terms }) => new Error(`This bet (${p.digest}) never reached Sui, and its round closed at ${hhmm(p.terms.closesAt)} UTC, so it can no longer be placed. Nothing was spent by it. To bet now, use a new requestId.`);
     /** A request already recorded. Confirmed: its receipt. Cut off: look its digest up on chain. Landed: finish the
      *  receipt. Failed: forget it (null; nothing was spent, so a fresh bet may go). Not there and its round still
-     *  open: refuse for now. Not there after the round closed: it can never be placed; the id is closed with that
-     *  answer, so a late retry never bets on a later round. */
+     *  open: refuse for now. Not there a day after the round closed: it can never be placed; the id is closed with
+     *  that answer, so a late retry never bets on a later round. */
     const settle = async (p: any): Promise<BetReceipt | null> => {
       if (!p) throw new Error('This request is already recorded, but its record could not be read. Check the chain before retrying.');
       if (p.print && p.print !== print) throw new Error('This requestId belongs to a different bet. No new bet was placed.');
       if (p.receipt) return p.receipt;
       if (p.state === 'closed' && p.terms) throw closed(p);
       if (typeof p.digest === 'string' && p.terms) {
-        // Sui's clock, read BEFORE the lookup (the bot's own clock may run fast). Past the close by a minute, the bet
-        // cannot run from then on, so the lookup that follows sees it if it ever ran.
-        const pastClose = await this.chainMs() > Date.parse(p.terms.closesAt) + 60_000;
         let r: Awaited<ReturnType<typeof this.net.client.getTransaction<{ effects: true; events: true }>>> | null = null;
         try { r = await this.net.client.getTransaction({ digest: p.digest, include: { effects: true, events: true } }); }
         catch (e: any) { if (!(e?.reason === 'notFound' || /not ?found/i.test(String(e?.message ?? e)))) throw new Error(`Could not ask Sui about this request (${p.digest}). Nothing was sent; try again.`); }
         if (r?.$kind === 'Transaction' && r.Transaction.effects?.status.success === true) return finish(p.digest, r.Transaction.events, p.terms);
         if (r?.$kind === 'FailedTransaction' || r?.Transaction?.effects?.status.success === false) { await this.store.delete(key); return null; }
         if (r) throw new Error(`Sui found this bet (${p.digest}) but not its result. Nothing was sent; try again.`);
-        // A minute of slack past the close: after it the venue no longer takes this round's orders.
-        if (pastClose) {
+        // Not found. Judged only by one node that says, in the same reply, "not found" and its own time (chain.ts).
+        // A minute past the close the venue takes no more orders for this round; closed for good a day after that.
+        const node = await absent(this.net.client, p.digest);
+        if (!node) throw catchingUp(p.digest);
+        const last = Date.parse(p.terms.closesAt) + 60_000;
+        if (node.ms > last) {
+          if (node.ms <= last + DAY_MS) throw new Error(`This bet (${p.digest}) is not on chain and its round closed at ${hhmm(p.terms.closesAt)} UTC, so it can no longer be placed. It is closed for good a day after the close; until then it is not certain. Nothing was sent.`);
+          // Signed at most the longest round (a week) and the wait before its close, for records kept before 0.4.2.
+          const from = typeof p.from === 'string' ? BigInt(p.from) : await checkpointBy(this.net.client, Date.parse(p.terms.closesAt) - 8 * DAY_MS, node.epoch);
+          if (from === null || node.lowest > from) throw unknownHistory(p.digest, from, node.lowest);
           await this.store.put(key, { state: 'closed', digest: p.digest, print, terms: p.terms });
           throw closed(p);
         }
@@ -284,8 +282,10 @@ export class Session {
 
     // Write the intent down before sending, so a timeout or a second process can never send it twice.
     const digestBefore = await Transaction.from(bytes).getDigest();
+    // The checkpoint it is signed at, so a late retry can check that a node still holds that much history.
+    const { height: from } = await tip(this.net.client);
     const terms: Terms = { side, marketId: q.marketId, queueId: q.queueId, strikeUsd: q.strikeUsd, closesAt: q.closesAt, payoutIfWinUsdc: q.payoutIfWinUsdc, minPayoutIfWinUsdc: q.minPayoutIfWinUsdc, sessionId: s.id };
-    if (!await this.store.create(key, { state: 'pending', digest: digestBefore, print, terms })) {
+    if (!await this.store.create(key, { state: 'pending', digest: digestBefore, print, terms, from: String(from) })) {
       const r = await settle(await this.store.get(key));
       if (!r) throw new Error('An earlier attempt of this bet failed on chain; nothing was spent. Try again.');
       return r;

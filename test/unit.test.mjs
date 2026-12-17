@@ -9,6 +9,18 @@ import { sameType } from '../dist/allowance.js';
 
 const A = '0x' + 'a'.repeat(64), B = '0x' + 'b'.repeat(64), C = '0x' + 'c'.repeat(64);
 
+// A stand-in for client.ledgerService: each call returns { response } like the gRPC client does. A "not found" carries
+// the node's stamps the way Sui's replies do.
+function ledger({ tx = () => ({}), info = () => ({ epoch: 10n, checkpointHeight: 500n }), epoch = () => null } = {}) {
+  const call = (f) => ({ response: (async () => f())() });
+  return {
+    getTransaction: (req) => call(() => tx(req.digest)),
+    getServiceInfo: () => call(info),
+    getEpoch: (req) => call(() => ({ epoch: epoch(req.epoch) })),
+  };
+}
+const notFound = (n) => Object.assign(new Error('Transaction not found'), { code: 'NOT_FOUND', meta: { 'x-sui-epoch': String(n.epoch), 'x-sui-timestamp-ms': String(n.ms), 'x-sui-lowest-available-checkpoint': String(n.lowest) } });
+
 function quote(over = {}) {
   const now = Date.now();
   const budget = 2_940_000n, fee = 30_000n, reserve = budget / 100n, estimated = 5_600_000n;
@@ -150,6 +162,8 @@ test('act needs the owner and a request id; a recorded request id never acts twi
     executeTransaction: async (o) => { sent.push(o); return onSend(o); },
     waitForTransaction: async () => ({}),
     simulateTransaction: async () => { throw new Error('reached a fresh build'); },
+    // A node that has nothing, at epoch 10, keeping everything since checkpoint 0.
+    ledgerService: ledger({ tx: () => { throw notFound({ epoch: 10n, ms: Date.now(), lowest: 0n }); } }),
   };
   const app = defineApp({ package: P, module: 'subscription', coinType: '0x2::sui::SUI', sessions: { package: P, registry: R } }, { client, store });
   const { key } = newSessionKey();
@@ -222,35 +236,55 @@ test('act needs the owner and a request id; a recorded request id never acts twi
   await assert.rejects(app.act(order), /found this request \(D6\) but not its result/);
   assert.equal((await store.get(k)).state, 'pending');
 
-  // Signed to run until epoch 10. Still epoch 10: the same bytes go again.
-  let epoch = '10';
-  client.getCurrentSystemState = async () => ({ systemState: { epoch } });
+  // From here a second node answers too (client.ledgerService): the one that says "not found" stamps its reply with
+  // its own epoch, time and oldest kept checkpoint, and only that reply decides whether a request can still run.
+  let node = { epoch: 10n, ms: Date.now(), lowest: 400n, has: false };
+  client.ledgerService = ledger({ tx: () => { if (node.has) return {}; throw notFound(node); }, epoch: (e) => ({ firstCheckpoint: 450n + e, start: { seconds: 0n, nanos: 0 } }) });
   onLookup = () => { throw Object.assign(new Error('Transaction D7 not found'), { reason: 'notFound' }); };
   onSend = () => ({ $kind: 'Transaction', Transaction: { digest: 'D7', effects: { status: { success: true } } } });
-  await store.put(k, { state: 'pending', digest: 'D7', print, bytes, signature: 'SIG', expires: '10' });
+
+  // Signed (at checkpoint 500) to run until epoch 10. Still epoch 10: the same bytes go again.
+  await store.put(k, { state: 'pending', digest: 'D7', print, bytes, signature: 'SIG', expires: '10', from: '500' });
   assert.equal(await app.act(order), 'D7');
-  // Epoch 12: it can never run. The id is closed with that answer, and a later retry gets it without asking the chain.
   const sentBefore = sent.length;
-  epoch = '12';
-  await store.put(k, { state: 'pending', digest: 'D8', print, bytes, signature: 'SIG', expires: '10' });
+
+  // Epoch 11: it can no longer run, but a node that was catching up could have crossed into epoch 11 during the
+  // lookup itself. Not closed and not sent; it says when it will be certain.
+  node = { ...node, epoch: 11n };
+  await store.put(k, { state: 'pending', digest: 'D8', print, bytes, signature: 'SIG', expires: '10', from: '500' });
+  await assert.rejects(app.act(order), /D8\) is not on chain and was signed to run only until epoch 10, so it can no longer run\. It is closed for good from epoch 12/);
+  assert.equal((await store.get(k)).state, 'pending');
+
+  // Epoch 12, and that node keeps every checkpoint since it was signed: it can never run. The id is closed with that
+  // answer, and a later retry gets it without asking the chain.
+  node = { ...node, epoch: 12n };
   await assert.rejects(app.act(order), /D8\) never reached Sui, and it was signed to run only until epoch 10\. It can no longer run/);
   assert.deepEqual(await store.get(k), { state: 'expired', digest: 'D8', print, expires: '10' });
   onLookup = () => { throw new Error('should not be asked'); };
   await assert.rejects(app.act(order), /can no longer run/);
-  assert.equal(sent.length, sentBefore);
+  onLookup = () => { throw Object.assign(new Error('Transaction D8 not found'), { reason: 'notFound' }); };
+
+  // The node no longer keeps the checkpoint it was signed at: "not found" there proves nothing.
+  node = { ...node, lowest: 501n };
+  await store.put(k, { state: 'pending', digest: 'D8', print, bytes, signature: 'SIG', expires: '10', from: '500' });
+  await assert.rejects(app.act(order), /no longer keeps transactions from when it was signed \(checkpoint 500; it keeps 501 on\)/);
+  assert.equal((await store.get(k)).state, 'pending');
+  // A 0.4.1 record has no checkpoint: the first checkpoint of the epoch it was signed in (9) stands in for it.
+  node = { ...node, lowest: 460n };
+  await store.put(k, { state: 'pending', digest: 'D8', print, bytes, signature: 'SIG', expires: '10' });
+  await assert.rejects(app.act(order), /checkpoint 459; it keeps 460 on/);
+  node = { ...node, lowest: 459n };
+  await assert.rejects(app.act(order), /D8\) never reached Sui/);
   await store.delete(k);
 
-  // 0.4.1: it ran in the last moment of its final epoch, between the epoch read and the lookup. The first chain call
-  // sees epoch 10 and nothing landed; every call after sees epoch 11 and the request landed. The epoch is read first,
-  // so it comes back confirmed (0.4.0 looked first and would have closed it as "never reached Sui" though it spent).
-  let calls = 0;
-  const later = () => calls++ > 0;
-  client.getCurrentSystemState = async () => ({ systemState: { epoch: later() ? '11' : '10' } });
-  onLookup = () => { if (later()) return { $kind: 'Transaction', Transaction: { effects: { status: { success: true } } } }; throw Object.assign(new Error('Transaction D9 not found'), { reason: 'notFound' }); };
-  await store.put(k, { state: 'pending', digest: 'D9', print, bytes, signature: 'SIG', expires: '10' });
-  assert.equal(await app.act(order), 'D9');
-  assert.equal((await store.get(k)).state, 'confirmed');
-  assert.equal(sent.length, sentBefore);
+  // The case 0.4.1 left open: the node behind the load balancer that answered the lookup had not read as far as the
+  // one that read the epoch. Now nothing is closed unless the node saying "not found" is itself past the margin, and
+  // a node that has the request while another does not stops everything.
+  node = { ...node, has: true };
+  await store.put(k, { state: 'pending', digest: 'D9', print, bytes, signature: 'SIG', expires: '10', from: '500' });
+  await assert.rejects(app.act(order), /One Sui node has this request \(D9\) and another does not yet/);
+  assert.equal((await store.get(k)).state, 'pending');
+  node = { ...node, has: false };
   await store.delete(k);
 
   // extra must build the same arguments every time: one that counts, or reads a millisecond clock, is caught before
@@ -259,12 +293,12 @@ test('act needs the owner and a request id; a recorded request id never acts twi
   await assert.rejects(app.act({ ...order, requestId: 'charge-0009', extra: (tx) => [tx.pure.u64(n++)] }), /different arguments on a second call/);
   await assert.rejects(app.act({ ...order, requestId: 'charge-0010', extra: (tx) => [tx.pure.u64(BigInt(Date.now()))] }), /different arguments on a second call/);
 
-  // The node is down: unknown is not missing, so nothing is sent.
-  onLookup = () => { throw Object.assign(new Error('Transaction D6 not found'), { reason: 'notFound' }); };
-  await store.put(k, { state: 'pending', digest: 'D6', print, bytes, signature: 'SIG', expires: '10' });
-  client.getCurrentSystemState = async () => { throw new Error('connect ECONNREFUSED'); };
-  await assert.rejects(app.act(order), /Could not read the current epoch/);
-  client.getCurrentSystemState = async () => ({ systemState: { epoch: '10' } });
+  // The node is down, or answers without its stamps: unknown is not missing, so nothing is sent.
+  await store.put(k, { state: 'pending', digest: 'D6', print, bytes, signature: 'SIG', expires: '10', from: '500' });
+  client.ledgerService = ledger({ tx: () => { throw Object.assign(new Error('unavailable'), { code: 'UNAVAILABLE' }); } });
+  await assert.rejects(app.act(order), /Could not ask Sui about this request \(D6\)/);
+  client.ledgerService = ledger({ tx: () => { throw Object.assign(new Error('not found'), { code: 'NOT_FOUND', meta: {} }); } });
+  await assert.rejects(app.act(order), /Could not ask Sui about this request \(D6\)/);
   onLookup = () => { throw new Error('connect ECONNREFUSED'); };
   await assert.rejects(app.act(order), /Could not ask Sui/);
   assert.equal(sent.length, sentBefore);
@@ -340,11 +374,11 @@ test('a bet cut off after sending is finished from the chain', async () => {
   const { SESSION_TYPE_PACKAGE } = await import('../dist/constants.js');
   const store = memoryStore();
   let onLookup = () => { throw Object.assign(new Error('Transaction x not found'), { reason: 'notFound' }); };
-  // Sui's clock (the shared 0x6 object): 0.4.1 decides "the round has closed" by it, not by this machine's clock.
-  let chainNow = () => Date.now();
+  // The node that says "not found" stamps its reply with its own time: that decides whether the round has closed.
+  let node = { epoch: 20n, ms: Date.now(), lowest: 400n, has: false };
   const client = {
     getTransaction: async ({ digest }) => onLookup(digest),
-    getObject: async ({ objectId }) => { assert.equal(objectId, '0x6'); return { object: { json: { timestamp_ms: String(chainNow()) } } }; },
+    ledgerService: ledger({ tx: () => { if (node.has) return {}; throw notFound(node); }, epoch: (e) => ({ firstCheckpoint: 100n * e, start: { seconds: (BigInt(Date.now()) - (20n - e) * 86_400_000n) / 1000n, nanos: 0 } }) }),
   };
   const { session } = Session.create({ client, store });
   session.setOwner(B);
@@ -359,7 +393,7 @@ test('a bet cut off after sending is finished from the chain', async () => {
   const bet = { side: 'up', usd: 3, requestId: id };
 
   // Not there yet: refused, nothing guessed.
-  await store.put(k, { state: 'pending', digest: 'B1', print, terms });
+  await store.put(k, { state: 'pending', digest: 'B1', print, terms, from: '500' });
   await assert.rejects(session.bet(bet), /pending or uncertain \(B1\) and is not on chain yet/);
   // It landed: the receipt is rebuilt from its event and the bet joins the list sweep() settles.
   onLookup = () => ({ $kind: 'Transaction', Transaction: { effects: { status: { success: true } }, events: [{ eventType: `${SESSION_TYPE_PACKAGE}::prediction_agent::BetQueued`, bcs: queued }] } });
@@ -368,39 +402,54 @@ test('a bet cut off after sending is finished from the chain', async () => {
   assert.deepEqual((await store.get(k)).receipt, r);
   assert.equal((await store.get(`pending/${session.address}`)).length, 1);
   // Failed on chain: the record goes (a fresh bet would be priced next).
-  await store.put(k, { state: 'pending', digest: 'B2', print, terms });
+  await store.put(k, { state: 'pending', digest: 'B2', print, terms, from: '500' });
   onLookup = () => ({ $kind: 'FailedTransaction', FailedTransaction: { effects: { status: { success: false } } } });
   await assert.rejects(session.bet(bet));
   assert.equal(await store.get(k), undefined);
-  // Never reached Sui and its round has closed: it can never be placed. The id is closed, so a late retry never bets
-  // on a later round.
+
+  // Never reached Sui and its round closed two minutes ago: it can no longer be placed, but a node catching up could
+  // have read past the close during the lookup itself. Not closed yet; it says when it will be certain.
   onLookup = () => { throw Object.assign(new Error('Transaction B4 not found'), { reason: 'notFound' }); };
-  const past = { ...terms, closesAt: new Date(Date.now() - 120_000).toISOString() };
-  await store.put(k, { state: 'pending', digest: 'B4', print, terms: past });
+  const closedAt = Date.now() - 120_000;
+  const past = { ...terms, closesAt: new Date(closedAt).toISOString() };
+  await store.put(k, { state: 'pending', digest: 'B4', print, terms: past, from: '500' });
+  await assert.rejects(session.bet(bet), /B4\) is not on chain and its round closed at .* UTC, so it can no longer be placed\. It is closed for good a day after the close/);
+  assert.equal((await store.get(k)).state, 'pending');
+  // A day after the close by that node's own stamp, and it keeps every checkpoint since the bet was signed: closed for
+  // good, so a late retry never bets on a later round.
+  node = { ...node, ms: closedAt + 60_000 + 86_400_000 + 1 };
   await assert.rejects(session.bet(bet), /B4\) never reached Sui, and its round closed at .* UTC, so it can no longer be placed/);
   assert.equal((await store.get(k)).state, 'closed');
   onLookup = () => { throw new Error('should not be asked'); };
   await assert.rejects(session.bet(bet), /can no longer be placed/);
-  // This machine's clock runs fast: by it the round closed two minutes ago, but Sui says only 30 s. Not closed yet.
   onLookup = () => { throw Object.assign(new Error('Transaction B5 not found'), { reason: 'notFound' }); };
+  // The node no longer keeps the checkpoint it was signed at: nothing is closed.
+  node = { ...node, lowest: 501n };
+  await store.put(k, { state: 'pending', digest: 'B5', print, terms: past, from: '500' });
+  await assert.rejects(session.bet(bet), /no longer keeps transactions from when it was signed \(checkpoint 500; it keeps 501 on\)/);
+  assert.equal((await store.get(k)).state, 'pending');
+  // A 0.4.1 record has no checkpoint: the first checkpoint of the epoch that began by eight days before the close
+  // stands in (epoch 11 here, checkpoint 1100), since a bet is signed at most a week and its wait before the close.
+  await store.put(k, { state: 'pending', digest: 'B5', print, terms: past });
+  node = { ...node, lowest: 1101n };
+  await assert.rejects(session.bet(bet), /checkpoint 1100; it keeps 1101 on/);
+  node = { ...node, lowest: 1100n };
+  await assert.rejects(session.bet(bet), /B5\) never reached Sui/);
+  // This machine's clock runs fast: by it the round closed two minutes ago, but the node says only 30 s. Not closed.
   const fastClosesAt = Date.now() - 120_000;
-  chainNow = () => fastClosesAt + 30_000;
-  await store.put(k, { state: 'pending', digest: 'B5', print, terms: { ...terms, closesAt: new Date(fastClosesAt).toISOString() } });
-  await assert.rejects(session.bet(bet), /pending or uncertain \(B5\) and is not on chain yet/);
+  node = { ...node, ms: fastClosesAt + 30_000 };
+  await store.put(k, { state: 'pending', digest: 'B6', print, terms: { ...terms, closesAt: new Date(fastClosesAt).toISOString() }, from: '500' });
+  await assert.rejects(session.bet(bet), /pending or uncertain \(B6\) and is not on chain yet/);
   assert.equal((await store.get(k)).state, 'pending');
-  // It lands between the clock read and the lookup (the first call sees 30 s past the close and nothing landed; later
-  // calls see 90 s and the bet landed): the clock is read first, so its receipt comes back, not "can no longer be placed".
-  let calls = 0;
-  const later = () => calls++ > 0;
-  chainNow = () => fastClosesAt + (later() ? 90_000 : 30_000);
-  onLookup = () => { if (later()) return { $kind: 'Transaction', Transaction: { effects: { status: { success: true } }, events: [{ eventType: `${SESSION_TYPE_PACKAGE}::prediction_agent::BetQueued`, bcs: queued }] } }; throw Object.assign(new Error('Transaction B5 not found'), { reason: 'notFound' }); };
-  assert.equal((await session.bet(bet)).digest, 'B5');
-  // Sui's clock cannot be read: unknown is not "closed".
-  await store.put(k, { state: 'pending', digest: 'B6', print, terms: past });
-  client.getObject = async () => { throw new Error('connect ECONNREFUSED'); };
-  await assert.rejects(session.bet(bet), /Could not read the time from Sui/);
+  // One node has it and the one asked about the time does not: nothing is decided.
+  node = { ...node, has: true, ms: Date.now() + 2 * 86_400_000 };
+  await store.put(k, { state: 'pending', digest: 'B7', print, terms: past, from: '500' });
+  await assert.rejects(session.bet(bet), /One Sui node has this request \(B7\)/);
+  node = { ...node, has: false };
+  // The node cannot be asked: unknown is not "closed".
+  client.ledgerService = ledger({ tx: () => { throw Object.assign(new Error('unavailable'), { code: 'UNAVAILABLE' }); } });
+  await assert.rejects(session.bet(bet), /Could not ask Sui about this request \(B7\)/);
   assert.equal((await store.get(k)).state, 'pending');
-  chainNow = () => Date.now(); client.getObject = async () => ({ object: { json: { timestamp_ms: String(chainNow()) } } });
   // A record written before 0.3.0 (no terms) is never guessed at.
   await store.put(k, { state: 'pending', digest: 'B3', print });
   await assert.rejects(session.bet(bet), /pending or uncertain \(B3\)/);

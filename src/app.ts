@@ -9,7 +9,7 @@ import { bcs } from '@mysten/sui/bcs';
 import { fromBase64, isValidSuiAddress, normalizeSuiAddress, toBase64 } from '@mysten/sui/utils';
 import { allowanceWithdrawal, coinsToAddressBalance, listAllowances, proposeForApp, revokeAllowance, sameType } from './allowance.js';
 import { WEEK_MS } from './constants.js';
-import { endpoints, flat, type EndpointOptions, type Endpoints } from './chain.js';
+import { absent, catchingUp, endpoints, epochStart, flat, tip, unknownHistory, type EndpointOptions, type Endpoints } from './chain.js';
 import { memoryStore, type Store } from './store.js';
 
 /** Where the yosuku_sessions library is published. Filled in per network as it ships; until then pass `sessions`. */
@@ -363,30 +363,31 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
     await net.client.waitForTransaction({ digest: res.Transaction.digest, timeout: 60_000 }).catch(() => {});
     return res.Transaction.digest;
   };
-  const epochNow = async (): Promise<bigint> => {
-    try { return BigInt((await net.client.getCurrentSystemState()).systemState.epoch); }
-    catch { throw new Error('Could not read the current epoch from Sui. Nothing was sent; try again.'); }
-  };
   const expired = (p: { digest: string; expires: string }) => new Error(`This request (${p.digest}) never reached Sui, and it was signed to run only until epoch ${p.expires}. It can no longer run, so nothing was spent by it. To do the action now, use a new requestId.`);
   /** A request that is already recorded. Confirmed: its digest. Cut off: look it up on chain; landed is confirmed,
    *  failed is forgotten (null: nothing was spent, so it may be built again), not there and still valid is sent again
-   *  as the same signed bytes, and not there after its expiry is closed for good with that answer. */
+   *  as the same signed bytes, and not there a full epoch after its expiry is closed for good with that answer. */
   const settle = async (p: any, rec: Rec): Promise<string | null> => {
     if (!p) throw new Error('This request is already recorded, but its record could not be read. Check the chain before retrying.');
     if (p.print !== rec.print) throw new Error('This requestId belongs to a different action. Nothing was sent.');
     if (typeof p.digest !== 'string') throw new Error('This request is already pending or uncertain. Check it on chain; do not send it again under a new id.');
     if (p.state === 'confirmed') return p.digest;
     if (p.state === 'expired') throw expired(p);
-    // The epoch is read BEFORE the lookup. Read after it, a request that ran in the last moment of its final epoch
-    // (between the two calls) would be closed as "never reached Sui" although it spent, and a new id would spend
-    // again. Read first, an epoch already past the expiry means it cannot run from then on, so the lookup that
-    // follows sees it if it ever ran.
-    const pastExpiry = typeof p.expires === 'string' && await epochNow() > BigInt(p.expires);
     const seen = await lookup(p.digest);
     if (seen === 'done') { await store.put(rec.key, { state: 'confirmed', digest: p.digest, print: rec.print }); return p.digest; }
     if (seen === 'failed') { await store.delete(rec.key); return null; }
-    if (pastExpiry) {
-      // Past its last epoch and not on chain: it can never run. The id stays closed, so an old retry never charges late.
+    // Not found. Whether it can still run is decided by one node that says, in the same reply, "not found" and how far
+    // it had read (see chain.ts). Only then is anything closed or sent again.
+    const node = await absent(net.client, p.digest);
+    if (!node) throw catchingUp(p.digest);
+    if (typeof p.expires === 'string' && node.epoch > BigInt(p.expires)) {
+      const last = BigInt(p.expires);
+      // Past its last epoch, so it can no longer run. Closed for good only a whole epoch later by that node's stamp,
+      // and only if that node still keeps every checkpoint since it was signed.
+      if (node.epoch < last + 2n) throw new Error(`This request (${p.digest}) is not on chain and was signed to run only until epoch ${last}, so it can no longer run. It is closed for good from epoch ${last + 2n} (about a day); until then it is not certain. Nothing was sent; do not send it again under a new id before then.`);
+      const from = typeof p.from === 'string' ? BigInt(p.from) : (await epochStart(net.client, last - 1n))?.first ?? null;
+      if (from === null || node.lowest > from) throw unknownHistory(p.digest, from, node.lowest);
+      // The id stays closed, so an old retry never charges late.
       await store.put(rec.key, { state: 'expired', digest: p.digest, print: rec.print, expires: p.expires });
       throw expired(p);
     }
@@ -402,9 +403,10 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
   };
   const run = async (tx: Transaction, signer: Signer, rec?: Rec): Promise<string> => {
     tx.setSenderIfNotSet(signer.toSuiAddress());
-    // A recorded request is signed to expire after the next epoch, so its stored copy cannot run weeks later.
-    let expires: bigint | undefined;
-    if (rec) { expires = await epochNow() + 1n; tx.setExpiration({ Epoch: String(expires) }); }
+    // A recorded request is signed to expire after the next epoch, so its stored copy cannot run weeks later. The
+    // checkpoint it was signed at is kept, so a late retry can check that a node still holds that much history.
+    let expires: bigint | undefined, from: bigint | undefined;
+    if (rec) { const t = await tip(net.client); expires = t.epoch + 1n; from = t.height; tx.setExpiration({ Epoch: String(expires) }); }
     const bytes = await tx.build({ client: net.client });
     const sim = await net.client.simulateTransaction({ transaction: bytes, checksEnabled: true, include: { effects: true } });
     const done = sim.Transaction ?? sim.FailedTransaction;
@@ -414,7 +416,7 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
     // different one for the same request, and a retry can finish this one.
     if (rec) {
       const digest = await Transaction.from(bytes).getDigest();
-      if (!await store.create(rec.key, { state: 'pending', digest, print: rec.print, bytes: toBase64(bytes), signature, expires: String(expires) })) {
+      if (!await store.create(rec.key, { state: 'pending', digest, print: rec.print, bytes: toBase64(bytes), signature, expires: String(expires), from: String(from) })) {
         const d = await settle(await store.get(rec.key), rec);
         if (d === null) throw new Error('An earlier attempt of this request failed on chain; nothing was spent. Try again.');
         return d;

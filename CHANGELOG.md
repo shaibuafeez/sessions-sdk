@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.4.2
+
+The last open item on the path that decides whether money moved, found in review of 0.4.1.
+
+- **"Never reached Sui" is decided by one node, from its own reply.** 0.4.1 read the epoch (or Sui's clock) in one call and
+  looked the transaction up in another. Behind a load-balanced endpoint those two calls can reach two nodes at different
+  heights: a node ahead gives the epoch, a node behind says "not found", and a request that ran is closed as unspent.
+  Now the lookup's own reply decides. Sui stamps every gRPC reply with the node's epoch, time and oldest kept checkpoint,
+  so the node that says "not found" is the node whose progress is checked.
+- **A day of margin.** Sui adds those stamps as the reply leaves, so a node catching up fast could pass the deadline
+  during the lookup itself. A request is now closed for good one full epoch after its expiry, and a bet one day after its
+  round closed, by that node's stamp. Until then a retry says it can no longer run and when the answer becomes final,
+  and sends nothing.
+- **History check.** Nodes prune old transactions. Each recorded request now keeps the checkpoint it was signed at, and
+  it is closed only if the node that answered still holds every checkpoint since then. Otherwise the retry says the node
+  cannot tell and asks for a full-history node. Records from 0.4.0 and 0.4.1 use the start of the epoch they were signed
+  in (bets: of the epoch eight days before the round's close).
+- If one node has the transaction and another does not, the retry stops and says so instead of deciding.
+
+Nothing that gets signed changes. A recorded request now also stores `from`, the checkpoint it was signed at. Upgrading
+from 0.4.1 needs no code change. The library's shared objects still have no version check; that needs a Move upgrade.
+
 ## 0.4.1
 
 Two timing fixes on the path that decides whether money moved, found in review of 0.4.0.
