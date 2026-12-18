@@ -78,17 +78,27 @@ t('a bet from a live, funded session simulates end to end (skips when no such se
     if (BigInt(b.addressBalance ?? b.balance) >= 3_000_000n) { pick = s; break; }
   }
   if (!pick) return ctx.skip('no live session with $3 in its wallet today');
-  // Stand in for that session's key: same address, cannot sign. Simulation needs no signature, so the bet is built,
-  // priced and simulated for real, and stops where the gas station asks for a signature.
-  const fake = { toSuiAddress: () => pick.agent, signTransaction: async () => { throw new Error('test key cannot sign'); } };
+  // Stand in for that session's key: same address, cannot sign. A dry run never signs: it builds and prices the bet,
+  // simulates it on mainnet with every check on, asks the gas station for a dry run, and returns a BetCheck.
+  let signed = 0;
+  const fake = { toSuiAddress: () => pick.agent, signTransaction: async () => { signed++; throw new Error('test key cannot sign'); } };
   const session = new Session(fake).setOwner(pick.owner);
   // The venue sells a side only while its price is inside its band, so one side can be off sale at an open.
   let last = '';
   for (let i = 0; i < 4; i++) {
     for (const side of ['up', 'down']) {
-      try { await session.bet({ side, usd: 3, requestId: `sdk-live-${Date.now()}`, dryRun: true, waitForOpen: true }); last = 'ran with a key that cannot sign'; }
+      let check = null;
+      try { check = await session.bet({ side, usd: 3, requestId: `sdk-live-${Date.now()}`, dryRun: true, waitForOpen: true }); }
       catch (e) { last = e.message; }
-      if (/gas station would not pay.*test key cannot sign/.test(last)) { console.log(`  $3 ${side} from a live session passed the chain's own simulation`); return; }
+      assert.equal(signed, 0, 'a dry run asked the key to sign');
+      if (check) {
+        assert.equal(check.dryRun, true);
+        assert.equal(check.side, side);
+        assert.ok(check.wouldSpendUpToUsd > 0 && check.wouldSpendUpToUsd <= 3, String(check.wouldSpendUpToUsd));
+        assert.ok(check.paysUsd > 0, String(check.paysUsd));
+        console.log(`  $3 ${side} from a live session passed the chain's simulation and the gas station's dry run`);
+        return;
+      }
       if (!/not on sale|opens in|preflight/.test(last)) assert.fail(last);
     }
   }
