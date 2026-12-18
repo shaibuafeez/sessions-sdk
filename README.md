@@ -16,6 +16,7 @@
   <a href="#how-a-session-works">How it works</a> &nbsp;·&nbsp;
   <a href="#your-move-module">Move</a> &nbsp;·&nbsp;
   <a href="#your-client">Client</a> &nbsp;·&nbsp;
+  <a href="#sign-in-from-another-device">Sign in by QR</a> &nbsp;·&nbsp;
   <a href="#for-ai-agents">For agents</a> &nbsp;·&nbsp;
   <a href="SPEC.md">The standard</a>
 </p>
@@ -160,6 +161,7 @@ await app.act({
 | `sessions()` | Every session a wallet has with your app, each `on`, `paused`, `expired` or `revoked`. |
 | `session()` | The live session between one wallet and one key, or `null`. |
 | `ownerOf()` | Who approved a key, read once from the chain. Refuses to guess between two wallets. |
+| `waitForSession()` | For a device signing in by QR: waits until a wallet approves its key, then returns the live session. |
 | `manageTx()` | The owner's controls: `'pause'`, `'resume'`, `'revoke'` or `{ maxSpend }`. Anything else is refused, not read as a pause. |
 
 - **One master secret, many users.** `deriveSessionKey(master, userId)` gives each user their own key, so a bot with a thousand users guards one secret and keeps no key table.
@@ -172,6 +174,39 @@ await app.act({
 - **Address balance.** Allowances spend a wallet's address balance, not its coin objects. `openTx` puts one window's worth there (`perWindow`, less what is already in it), in the same signature: a year of $10 a month needs $10 to start, not $120. `fund: 'lifetime'` or an amount asks for more, and `topUpTx()` adds more later. For SUI it names the coins that pay its gas, takes the amount from them and leaves 0.1 SUI for gas, so only that amount moves. A wallet that holds all its SUI in its address balance (no coin objects) has nothing to move: `openTx` needs nothing more when that balance covers the window, and `topUpTx` says "The wallet has none of this coin to put in". If the wallet holds less, `openTx` refuses; pass `ifShort: 'fund-part'` to open it with what is there.
 
   One thing outside this SDK: once a wallet has SUI in its address balance, a transaction that newer Sui SDKs build without naming its gas coins pays gas partly from that balance and moves every SUI coin of the wallet into it (seen with `@mysten/sui` 2.39). The SUI is still the owner's, and an allowance can only spend what its limits allow, but it is no longer in coins. Transactions from this SDK name their gas coins.
+
+## Sign in from another device
+
+A device that should act for someone (a browser tab, a bot, a robot, a terminal) makes its own key and shows a QR code. The person scans it with their phone, Slush opens your approve page, they check the code and approve one limit. The device sees the approval on chain and is signed in. The person's private key never leaves their phone, and the device's key never leaves the device.
+
+```ts
+import { newSessionKey, signInRequest, qrCode } from '@yosuku/sessions';
+
+// On the device.
+const { key, secret } = newSessionKey();                 // keep `secret` on this device only
+const request = signInRequest({ approveUrl: 'https://your.app/approve', agent: key.toSuiAddress(), device: 'Kitchen robot' });
+show(qrCode(request.slushUrl));                          // an <svg>; qrCode(request.slushUrl, 'text') in a terminal
+show(request.code);                                      // "482 913": your approve page shows the same code
+const session = await app.waitForSession(key.toSuiAddress());   // null after 10 minutes
+// Signed in. Store session.owner, and show its last four characters so the person sees it is their wallet.
+```
+
+```ts
+import { readSignIn } from '@yosuku/sessions';
+
+// On your approve page. A phone camera opens it inside Slush.
+const ask = readSignIn(location.href);                   // { agent, device, code }
+// Show: "Kitchen robot wants to act for you. Code 482 913. Up to $10 an action, $25 a week, for 30 days."
+await signAndExecute({ transaction: await app.openTx({ owner: account.address, agent: ask.agent, maxSpend, perWindow, days }) });
+```
+
+- **In a browser,** make the device's key non-extractable so no script can copy it out: `WebCryptoSigner.generate({ extractable: false })` from `@mysten/webcrypto-signer`, kept in IndexedDB. `act()` takes any Sui `Signer`.
+- **The code** is six digits from the key's address, a check against mix-ups (two screens, two codes), not a secret. Ask people to approve only a code they can see on their own device.
+- **The link carries only** the device's address and the name it gave itself. `readSignIn` cleans the name to plain words; show it as the device's own claim.
+- **Two wallets approved the same key** (anyone can name any key): `waitForSession` refuses to guess and throws. Make a new key and show a new code.
+- **No Slush?** `request.url` opens in any browser with a Sui wallet.
+- **The starter has the device side:** `init` writes `sign-in.mjs`, which prints the QR in the terminal and waits.
+- **Bitcoin Higher or Lower** already has its approve page: `qrCode(slushLink(session.approvalLink(limits)))`, then `session.waitForOwner()`.
 
 ## What a session guarantees
 

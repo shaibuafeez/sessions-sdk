@@ -556,3 +556,100 @@ test('init refuses the names that do not compile', async () => {
   for (const n of ['move', 'struct', 'match']) assert.match(init(n), /is a Move keyword/, n);
   assert.equal(init('coin_tips'), 'made');
 });
+
+// Sign in from another device (0.7.0).
+test('a sign-in link names the key, keeps the page, opens in Slush, and reads back the same', async () => {
+  const { signInRequest, readSignIn, pairingCode, slushLink } = await import('../dist/index.js');
+  const agent = '0x' + '1f'.repeat(32);
+  const r = signInRequest({ approveUrl: 'https://shop.example/approve?plan=pro', agent, device: 'Chrome on Mac' });
+  const u = new URL(r.url);
+  assert.equal(u.origin + u.pathname, 'https://shop.example/approve');
+  assert.equal(u.searchParams.get('plan'), 'pro');
+  assert.equal(u.searchParams.get('agent'), agent);
+  assert.equal(r.slushUrl, `https://my.slush.app/browse/${encodeURIComponent(r.url)}`);
+  assert.equal(slushLink(r.url), r.slushUrl);
+  assert.match(r.code, /^\d{3} \d{3}$/);
+  assert.equal(pairingCode(agent), r.code);
+  assert.notEqual(pairingCode('0x' + '2e'.repeat(32)), r.code);
+  // The approve page reads the same key, name and code, from the link or from the Slush wrapper's inner page.
+  assert.deepEqual(readSignIn(r.url), { agent, device: 'Chrome on Mac', code: r.code });
+  assert.deepEqual(readSignIn(new URL(decodeURIComponent(r.slushUrl.split('/browse/')[1])).searchParams), { agent, device: 'Chrome on Mac', code: r.code });
+});
+
+test('a sign-in link refuses what it should, and a device name is only ever plain words', async () => {
+  const { signInRequest, readSignIn } = await import('../dist/index.js');
+  const agent = '0x' + '1f'.repeat(32);
+  assert.throws(() => signInRequest({ approveUrl: 'http://shop.example/approve', agent }), /https/);
+  assert.throws(() => signInRequest({ approveUrl: 'javascript:alert(1)', agent }), /https/);
+  assert.throws(() => signInRequest({ approveUrl: 'shop.example/approve', agent }), /full URL/);
+  assert.throws(() => signInRequest({ approveUrl: 'https://shop.example/approve', agent: '0x1f' }), /full Sui address/);
+  assert.throws(() => readSignIn('https://shop.example/approve'), /full Sui address/);
+  assert.throws(() => readSignIn('https://shop.example/approve?agent=0xzz'), /full Sui address/);
+  assert.ok(signInRequest({ approveUrl: 'http://localhost:3000/approve', agent }).url.startsWith('http://localhost:3000/'));
+  const r = signInRequest({ approveUrl: 'https://shop.example/approve', agent, device: '<img src=x onerror=alert(1)> Robot\u0000 arm   number 7, kitchen and a very long tail' });
+  assert.doesNotMatch(r.device, /[<>=\u0000]/);
+  assert.ok(r.device.length <= 40, r.device);
+  assert.match(r.device, /^img src x onerror alert\(1\) Robot arm/);
+  // A link with a hostile name reads back cleaned too.
+  const u = new URL(r.url); u.searchParams.set('device', '"><script>x</script>');
+  assert.doesNotMatch(readSignIn(u.toString()).device, /[<>"]/);
+  assert.equal(signInRequest({ approveUrl: 'https://shop.example/approve?device=old', agent }).device, null);
+  assert.equal(new URL(signInRequest({ approveUrl: 'https://shop.example/approve?device=old', agent }).url).searchParams.get('device'), null);
+});
+
+test('the QR code, as a picture and as terminal text, scans back to exactly the Slush link', async () => {
+  const { signInRequest, qrCode } = await import('../dist/index.js');
+  const decodeQR = (await import('qr/decode.js')).default ?? (await import('qr/decode.js')).decodeQR;
+  const { slushUrl } = signInRequest({ approveUrl: 'https://shop.example/approve', agent: '0x' + '1f'.repeat(32), device: 'Robot 7' });
+  // Paint a grid of dark cells (true) as a black-on-white image, 6 px a cell with a white margin, and scan it.
+  const scan = (dark) => {
+    const S = 6, M = 4, n = dark.length, w = (n + 2 * M) * S;
+    const data = new Uint8ClampedArray(w * w * 4).fill(255);
+    for (let y = 0; y < n; y++) for (let x = 0; x < dark[y].length; x++) if (dark[y][x])
+      for (let dy = 0; dy < S; dy++) for (let dx = 0; dx < S; dx++) { const i = (((y + M) * S + dy) * w + (x + M) * S + dx) * 4; data[i] = data[i + 1] = data[i + 2] = 0; }
+    return decodeQR({ width: w, height: w, data });
+  };
+  // SVG: every dark cell is a 1x1 square in the path.
+  const svg = qrCode(slushUrl, 'svg');
+  assert.match(svg, /^<svg [^>]*viewBox="0 0 (\d+) \1"/);
+  const size = Number(/viewBox="0 0 (\d+)/.exec(svg)[1]);
+  const fromSvg = Array.from({ length: size }, () => Array(size).fill(false));
+  // Each cell is a subpath: an absolute (M) or relative (m) move to its corner, then a 1x1 square closed with Z, which
+  // returns the pen to that corner.
+  let px = 0, py = 0, cells = 0;
+  for (const m of /d="([^"]+)"/.exec(svg)[1].matchAll(/([Mm])(-?\d+) (-?\d+)/g)) {
+    if (m[1] === 'M') { px = Number(m[2]); py = Number(m[3]); } else { px += Number(m[2]); py += Number(m[3]); }
+    fromSvg[py][px] = true; cells++;
+  }
+  assert.ok(cells > 300, `only ${cells} cells read from the svg`);
+  assert.equal(scan(fromSvg), slushUrl);
+  // Text: two rows a line; a full block is light on both, a space dark on both (light on a dark terminal).
+  const text = qrCode(slushUrl, 'text').split('\n').filter(Boolean);
+  const top = { '█': false, '▀': false, '▄': true, ' ': true }, bottom = { '█': false, '▀': true, '▄': false, ' ': true };
+  const fromText = text.flatMap((line) => [[...line].map((c) => top[c]), [...line].map((c) => bottom[c])]);
+  assert.ok(fromText.every((row) => row.every((v) => typeof v === 'boolean')), 'only block characters');
+  assert.equal(scan(fromText), slushUrl);
+  assert.throws(() => qrCode(slushUrl, 'png'), /svg/);
+});
+
+test('the wallet that approved a key is read from Opened events: this app, this key, and refusing two', async () => {
+  const { ownersFromOpened } = await import('../dist/app.js');
+  const app = '0x' + 'ab'.repeat(32) + '::shop::Shop';
+  const agent = '0x' + '1f'.repeat(32), other = '0x' + '2e'.repeat(32);
+  const ev = (o) => ({ contents: { json: { session: '0x' + '5'.repeat(64), owner: A, agent, app: app.slice(2), coin: '0x2::sui::SUI', max_spend: '1', expires_ms: '1', ...o } } });
+  assert.deepEqual(ownersFromOpened([ev({})], agent, app), [A]);
+  assert.deepEqual(ownersFromOpened([ev({ agent: other })], agent, app), []);
+  assert.deepEqual(ownersFromOpened([ev({ app: ('cd'.repeat(32)) + '::shop::Shop' })], agent, app), []);
+  assert.deepEqual(ownersFromOpened([ev({ app: ('ab'.repeat(32)) + '::shop::Other' })], agent, app), []);
+  assert.deepEqual(ownersFromOpened([ev({}), ev({}), ev({ owner: B })], agent, app).sort(), [A, B].sort());
+  assert.deepEqual(ownersFromOpened([ev({ owner: 'nope' }), { contents: null }, null], agent, app), []);
+  assert.deepEqual(ownersFromOpened(null, agent, app), []);
+});
+
+test('a wait in which Sui never answers says so, instead of "nobody approved"', async () => {
+  const { defineApp } = await import('../dist/index.js');
+  const app = defineApp({ package: '0x' + 'ab'.repeat(32), module: 'shop', coinType: '0x2::sui::SUI', network: 'localnet', sessions: { package: '0x' + 'cd'.repeat(32), registry: '0x' + 'ef'.repeat(32) } }, { graphqlUrl: 'http://127.0.0.1:1/graphql' });
+  await assert.rejects(app.waitForSession('0x' + '1f'.repeat(32), { timeoutMs: 1500, everyMs: 1000 }), /Could not read new sessions from Sui/);
+  await assert.rejects(app.waitForSession('0x1f'), /complete Sui address/);
+  await assert.rejects(app.waitForSession('0x' + '1f'.repeat(32), { owner: 'me' }), /owner must be a complete Sui address/);
+});

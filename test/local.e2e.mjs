@@ -9,8 +9,8 @@ import { Ed25519Keypair } from '@mysten/sui/keypairs/ed25519';
 import { Transaction } from '@mysten/sui/transactions';
 import { createHash } from 'node:crypto';
 import { normalizeSuiAddress, toBase64 } from '@mysten/sui/utils';
-import { defineApp, memoryStore, newSessionKey } from '../dist/index.js';
-import { fingerprint } from '../dist/app.js';
+import { defineApp, memoryStore, newSessionKey, signInRequest, readSignIn, qrCode } from '../dist/index.js';
+import { fingerprint, openedBy } from '../dist/app.js';
 
 const RPC = process.env.LOCAL_RPC ?? 'http://127.0.0.1:9000', FAUCET = process.env.LOCAL_FAUCET ?? 'http://127.0.0.1:9123';
 const SUI_BIN = process.env.SUI_BIN ?? 'sui';
@@ -267,5 +267,51 @@ async function shopWithKey(a = app, { keyFunds = 'coin', who = owner, perWindow 
   await broke.pay(ONE, 'drain-000001');
   await assert.rejects(broke.pay(ONE / 10n, 'drain-000002'), /Refused by the chain's own simulation; nothing was signed: (over|the address balance holds less)/);
   step('a refusal says what the chain said, in words');
+}
+{
+  // Sign in from another device (0.7.0). The device makes its own key and shows a QR code; the person's phone opens the
+  // approve page, which reads the key from the link and asks their wallet to sign openTx; the device waits on chain.
+  const { key } = newSessionKey();
+  const payee = new Ed25519Keypair().toSuiAddress();
+  const fund = new Transaction(); fund.setSender(payer.toSuiAddress());
+  fund.transferObjects([fund.splitCoins(fund.gas, [2n * ONE])[0]], key.toSuiAddress());
+  await send(fund, payer);
+  const request = signInRequest({ approveUrl: 'http://localhost:3000/approve?plan=pro', agent: key.toSuiAddress(), device: 'Kitchen robot' });
+  assert.match(qrCode(request.slushUrl, 'text'), /█/);
+  const waiting = app.waitForSession(key.toSuiAddress(), { timeoutMs: 90_000, everyMs: 1000 });
+  // The phone: the approve page reads which key is asking and shows the same code the device shows.
+  const asked = readSignIn(new URL(decodeURIComponent(request.slushUrl.split('/browse/')[1])));
+  assert.equal(asked.agent, normalizeSuiAddress(key.toSuiAddress()));
+  assert.equal(asked.code, request.code);
+  assert.equal(asked.device, 'Kitchen robot');
+  const person = await wallet();
+  await send(await app.openTx({ owner: person.toSuiAddress(), agent: asked.agent, maxSpend: ONE, perWindow: 2n * ONE, days: 7, fund: 2n * ONE, ifShort: 'fund-part', label: 'Robot', extra: (t) => [t.pure.address(payee)] }), person);
+  const t0 = Date.now();
+  const signedIn = await waiting;
+  assert.ok(signedIn, 'the device never saw the approval');
+  assert.equal(signedIn.owner, normalizeSuiAddress(person.toSuiAddress()));
+  assert.equal(signedIn.state, 'on');
+  await app.act({ signer: key, owner: signedIn.owner, fn: 'charge', amount: ONE / 2n, requestId: 'signin-000001' });
+  assert.equal(await balance(payee), ONE / 2n);
+  step(`a device signed in by QR: the phone approved, the device saw it in ${Date.now() - t0} ms and charged 0.5 SUI`);
+
+  // Approved before the device started waiting: found at once.
+  const again = await app.waitForSession(key.toSuiAddress(), { timeoutMs: 5000 });
+  assert.equal(again?.owner, signedIn.owner);
+  // Nobody approved: null when the time runs out. Stopped: it throws.
+  const { key: lonely } = newSessionKey();
+  assert.equal(await app.waitForSession(lonely.toSuiAddress(), { timeoutMs: 2500, everyMs: 1000 }), null);
+  const stop = new AbortController(); setTimeout(() => stop.abort(new Error('closed the QR screen')), 300);
+  await assert.rejects(app.waitForSession(lonely.toSuiAddress(), { timeoutMs: 60_000, signal: stop.signal }), /closed the QR screen/);
+  // A second wallet approves the same key (anyone can name any key): the device refuses to guess whose it is.
+  const stranger2 = await wallet();
+  await send(await app.openTx({ owner: stranger2.toSuiAddress(), agent: key.toSuiAddress(), maxSpend: ONE, perWindow: ONE, days: 1, fund: ONE, ifShort: 'fund-part', extra: (t) => [t.pure.address(stranger2.toSuiAddress())] }), stranger2);
+  // GraphQL trails the chain by a checkpoint or so: wait until it has the second approval.
+  const appType = `${normalizeSuiAddress(pkg)}::subscription::Subscription`;
+  for (let i = 0; i < 40 && (await openedBy('http://127.0.0.1:9125/graphql', pkg, appType, key.toSuiAddress())).length < 2; i++) await new Promise((r) => setTimeout(r, 250));
+  await assert.rejects(app.waitForSession(key.toSuiAddress(), { timeoutMs: 5000 }), /More than one wallet approved this key/);
+  // Knowing the owner skips the search.
+  assert.equal((await app.waitForSession(key.toSuiAddress(), { owner: person.toSuiAddress(), timeoutMs: 5000 }))?.id, signedIn.id);
+  step('approved earlier: found at once; never approved: null; stopped: throws; two wallets: refuses to guess; owner known: no search');
 }
 console.log('\nall local end-to-end checks passed');

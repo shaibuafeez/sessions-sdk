@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.7.0
+
+- **Sign in from another device, by QR code.** A device (a bot, a robot, a terminal, a browser on someone else's
+  computer) makes its own session key and shows a QR code. The person scans it with their phone, Slush opens your
+  approve page, they approve one limit, and the device is signed in. Their private key stays on their phone; the
+  device's key stays on the device.
+  - `signInRequest({ approveUrl, agent, device })`: the link, the same link opened inside Slush (`slushUrl`, for the QR
+    code), and a six-digit `code` the device and the approve page both show.
+  - `readSignIn(url)` for the approve page: which key is asking, its name (cleaned to plain words) and the code.
+  - `qrCode(text, 'svg' | 'text')`: an SVG for a page, block characters for a terminal. Built on `qr` (no dependencies).
+  - `app.waitForSession(agent)`: waits until a wallet approves the key, then returns the live session. It finds the
+    wallet from the library's `Opened` events and reads the session itself from chain. It refuses to guess when two
+    wallets approved the same key, and takes `owner`, `timeoutMs`, `everyMs` and an abort `signal`.
+  - `slushLink(url)` and `qrCode` are also exported from `@yosuku/sessions/predict`, for a QR code of
+    `session.approvalLink()`.
+  - `init` writes `sign-in.mjs`, the device side, ready to run, and a `.gitignore` that keeps the device's key out of git.
+- **The standard** gains C8: what an approve page and a device show when signing in from another device.
+- Tested on a local network: a device waits, a phone-style approval opens the session, the device sees it in under two
+  seconds and charges; approved earlier, never approved, stopped, two wallets and a known owner each behave as above.
+  The starter's own `sign-in.mjs` signed a device in the same way.
+
 ## 0.6.3
 
 - **DeepBook Predict version 6.** On December 17, 2026 DeepBook moved Predict on mainnet to version 6 and switched off

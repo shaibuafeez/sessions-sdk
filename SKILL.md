@@ -123,7 +123,7 @@ const app = defineApp(
 );
 ```
 
-`registry` is the object of type `<pkg>::session::Registry` created by the publish: read it from the publish's `objectTypes` (`include: { effects: true, objectTypes: true }`), and the package id from the changed object whose `outputState` is `PackageWrite`. `app.act()` always takes `owner`. (`ownerOf` reads Sui's GraphQL object index, which a plain local network does not run.)
+`registry` is the object of type `<pkg>::session::Registry` created by the publish: read it from the publish's `objectTypes` (`include: { effects: true, objectTypes: true }`), and the package id from the changed object whose `outputState` is `PackageWrite`. `app.act()` always takes `owner`. (`ownerOf` and `waitForSession` read Sui's GraphQL, which a plain local network does not run: start it with `sui start --with-faucet --with-graphql --with-indexer --force-regenesis`, which needs Postgres installed, or pass `owner` to `waitForSession`.)
 
 To try a web page without real money, dApp Kit's `<WalletProvider enableUnsafeBurner>` gives an in-page wallet on the local network.
 
@@ -221,6 +221,35 @@ Things that trip people up:
 - **Address balance.** Allowances spend the owner's address balance. `openTx` puts one window's worth there (`perWindow`, less what is already in it), in the same signature; for SUI it names the coins that pay its gas, takes the amount from them and leaves 0.1 SUI for gas. `fund: 'lifetime'` or an amount asks for more. If the wallet holds less, `openTx` refuses; ask for less or pass `ifShort: 'fund-part'`. For later windows the owner signs `app.topUpTx({ owner, upTo })`; money they deposit as coin objects needs that move before a session can spend it. Many wallets (Slush among them) can hold all their SUI in the address balance with no coin objects: then there is nothing to move, `openTx` needs nothing more when that balance covers the window, and `topUpTx` says "The wallet has none of this coin to put in". That is not an error to work around.
 - **Your own actions in a bigger transaction:** `app.call(tx, session, fn, amount, extra)` adds the action to a transaction you build yourself; then `app.execute(tx, key)`.
 - **The owner is yours to keep.** `act` always takes `owner`. Anyone can name any key in an approval (it only ever spends the namer's money), so a lookup by key can turn ambiguous at any time. Save the owner when they approve; `ownerOf(agent)` finds it once and refuses to guess between two.
+
+### Sign a device in by QR code
+
+When the thing that acts is not where the person's wallet is (a bot, a robot, a terminal, a browser on another computer), the device makes its own key and shows a QR code; the person approves on their phone; the device waits on chain.
+
+```ts
+import { newSessionKey, signInRequest, readSignIn, qrCode, slushLink } from '@yosuku/sessions';
+
+// The device.
+const { key, secret } = newSessionKey();   // the secret stays on this device
+const request = signInRequest({ approveUrl: 'https://your.app/approve', agent: key.toSuiAddress(), device: 'Kitchen robot' });
+qrCode(request.slushUrl);            // <svg> string for a page; qrCode(request.slushUrl, 'text') for a terminal
+request.code;                        // "414 044": show it beside the QR
+const session = await app.waitForSession(key.toSuiAddress());   // AppSession or null after 10 min; { signal } to stop
+// Store session.owner; show "Signed in to the wallet ending <last 4>".
+
+// The approve page (opens inside Slush from the QR, or in any browser with a Sui wallet).
+const ask = readSignIn(location.href);   // { agent, device, code }; throws on a link with no key
+// Show ask.device, ask.code and the limits (C1), then the wallet signs:
+await signAndExecute({ transaction: await app.openTx({ owner: account.address, agent: ask.agent, maxSpend, perWindow, days, extra }) });
+```
+
+- `slushUrl` is `https://my.slush.app/browse/<your page, encoded>`: a phone camera opens Slush on it. `request.url` is the plain page.
+- `approveUrl` must be https (http only on localhost). Your page's own query parameters are kept; `agent` and `device` are added.
+- The device name is cleaned to plain words, 40 characters at most. Show it as the device's claim, never as markup.
+- `waitForSession` throws "More than one wallet approved this key" when two wallets name it: make a new key and code, do not pick one.
+- In a browser, use `WebCryptoSigner.generate({ extractable: false })` from `@mysten/webcrypto-signer` as the device's key; any `Signer` works with `act`.
+- For Bitcoin Higher or Lower the approve page already exists: `qrCode(slushLink(session.approvalLink(limits)))`, then `session.waitForOwner()`.
+- The starter's `sign-in.mjs` is the device side, ready to run: `APPROVE_URL=https://your.app/approve node sign-in.mjs`.
 
 ## 7. What the owner must see (client and wallet rules)
 

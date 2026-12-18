@@ -21,7 +21,8 @@ Makes <folder> (default ./<name>) with:
   move/<name>/                 your module and its tests, following the session standard
   move/vendor/yosuku_sessions  the sessions library it builds against
   sessions.config.json         where your client reads its ids from
-  example.mjs                  the owner's approval and the session key's action`);
+  example.mjs                  the owner's approval and the session key's action
+  sign-in.mjs                  a device signing in by QR code: scan, approve on the phone, signed in`);
   process.exit(code);
 }
 
@@ -232,6 +233,43 @@ export const end = async (owner) => {
 };
 `,
 
+  'sign-in.mjs': `// This script is a device (a bot, a robot, a terminal) signing in from someone's phone. It prints a QR code; they
+// scan it, Slush opens your approve page, they approve one limit, and the device is signed in.
+//
+//   APPROVE_URL=https://your.app/approve node sign-in.mjs
+//
+// Your approve page reads the request with readSignIn(location.href), shows the device's name, the code and the
+// limits, and asks their wallet to sign app.openTx({ owner, agent, ... }). See the README's "Sign in from another device".
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { defineApp, newSessionKey, qrCode, sessionKeyFromSecret, signInRequest } from '@yosuku/sessions';
+
+const app = defineApp(JSON.parse(readFileSync(new URL('./sessions.config.json', import.meta.url), 'utf8')));
+const approveUrl = process.env.APPROVE_URL;
+if (!approveUrl) { console.error('Set APPROVE_URL to your approve page.'); process.exit(1); }
+
+// This device's own key. Its secret stays here, in a file only you can read (gitignored). It holds none of their money.
+const keyFile = new URL('./device-key.json', import.meta.url);
+let key;
+if (existsSync(keyFile)) key = sessionKeyFromSecret(JSON.parse(readFileSync(keyFile, 'utf8')).secret);
+else { const made = newSessionKey(); key = made.key; writeFileSync(keyFile, JSON.stringify({ secret: made.secret }), { mode: 0o600 }); }
+
+const request = signInRequest({ approveUrl, agent: key.toSuiAddress(), device: process.env.DEVICE_NAME ?? 'Terminal' });
+console.log(qrCode(request.slushUrl, 'text'));
+console.log(\`Scan this with your phone (or open \${request.url}).\\nApprove only if the page shows \${request.code}.\\n\`);
+
+const session = await app.waitForSession(key.toSuiAddress());
+if (!session) { console.log('Nobody approved in 10 minutes. Run it again.'); process.exit(1); }
+writeFileSync(new URL('./device-owner.json', import.meta.url), JSON.stringify({ owner: session.owner }) + '\\n');
+console.log(\`Signed in to the wallet ending \${session.owner.slice(-4)}, until \${new Date(session.expiresMs).toLocaleString()}. If that is not your wallet, revoke it.\`);
+console.log('From now on this device acts with app.act({ signer: key, owner, ... }), inside that limit.');
+`,
+
+  '.gitignore': `node_modules
+device-key.json
+device-owner.json
+.sessions
+`,
+
   'README.md': `# ${name}
 
 Sessions for your protocol, on Sui allowances. Made with \`@yosuku/sessions\`.
@@ -240,6 +278,7 @@ Sessions for your protocol, on Sui allowances. Made with \`@yosuku/sessions\`.
 2. **Test.** \`cd move/${name} && sui move test\` (Sui 1.82 or newer).
 3. **Publish** your package with \`sui client publish\`, and put its id in \`sessions.config.json\`.
 4. **Use it.** \`example.mjs\` has the owner's approval and the session key's action.
+5. **Sign a device in by QR.** \`APPROVE_URL=https://your.app/approve node sign-in.mjs\` prints a QR code; the person approves on their phone.
 
 The rules your module must keep are in the standard: node_modules/@yosuku/sessions/SPEC.md
 `,

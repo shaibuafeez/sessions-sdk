@@ -110,6 +110,12 @@ export interface App {
    *  Refuses to guess between two wallets. Use it once, right after the approval, and store the answer: anyone can
    *  open a session naming any key, so a stranger can make this ambiguous later. */
   ownerOf(agent: string): Promise<string | null>;
+  /** For the device being signed in (see signInRequest): wait until a wallet approves a session of this app for this
+   *  key, then return the live session (its `owner` is the wallet to store). The wallet is found from the library's
+   *  Opened events, then the session itself is read from chain. Pass `owner` when you already know it. Resolves null
+   *  when the time runs out (default 10 minutes), or throws when Sui never answered in that time. Throws when more than one
+   *  wallet approved the key: then make a new key and show a new code. */
+  waitForSession(agent: string, o?: { owner?: string; timeoutMs?: number; everyMs?: number; signal?: AbortSignal }): Promise<AppSession | null>;
   /** For the session key's transaction: the three arguments every spend function takes, in order
    *  (session, allowance, withdrawal). Add your own and the clock, and call your module. */
   spendArgs(tx: Transaction, s: AppSession, amount: bigint): [TransactionObjectArgument, TransactionObjectArgument, TransactionObjectArgument];
@@ -211,6 +217,31 @@ export async function fingerprint(fn: string, amount: bigint, extra?: (tx: Trans
   await new Promise((r) => setTimeout(r, 3));
   if (once() !== first) throw new Error('extra built different arguments on a second call. It must build the same ones every time (no clock or random values), or a retry could not match the first try. Nothing was sent.');
   return sha(first);
+}
+
+/** The wallets that opened a session of `app` for `agent`, from Opened events (newest first, as GraphQL returns them).
+ *  Exported for tests; apps use waitForSession. */
+export function ownersFromOpened(nodes: unknown, agent: string, app: string): string[] {
+  if (!Array.isArray(nodes)) return [];
+  const me = normalizeSuiAddress(agent);
+  const owners = new Set<string>();
+  for (const n of nodes) {
+    const j = (n as any)?.contents?.json;
+    if (!j || typeof j.agent !== 'string' || typeof j.owner !== 'string' || typeof j.app !== 'string') continue;
+    if (!isValidSuiAddress(j.agent) || !isValidSuiAddress(j.owner)) continue;
+    if (normalizeSuiAddress(j.agent) !== me || !sameType(j.app, app)) continue;
+    owners.add(normalizeSuiAddress(j.owner));
+  }
+  return [...owners];
+}
+
+/** Who opened a session of `app` for `agent` recently: the last 50 sessions opened with this library, any app. */
+export async function openedBy(graphqlUrl: string, sessionsPackage: string, app: string, agent: string): Promise<string[]> {
+  const query = 'query ($type: String!) { events(last: 50, filter: { type: $type }) { nodes { contents { json } } } }';
+  const r = await fetch(graphqlUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query, variables: { type: `${normalizeSuiAddress(sessionsPackage)}::session::Opened` } }), signal: AbortSignal.timeout(15_000) });
+  const nodes = (await r.json().catch(() => null) as any)?.data?.events?.nodes;
+  if (!r.ok || !Array.isArray(nodes)) throw new Error('Could not read new sessions from Sui.');
+  return ownersFromOpened(nodes, agent, app);
 }
 
 export function defineApp(config: AppConfig, options: AppOptions = {}): App {
@@ -568,8 +599,47 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
   };
   const execute: App['execute'] = (tx, signer) => run(tx, signer);
 
+  const waitForSession: App['waitForSession'] = async (agent, o = {}) => {
+    if (typeof agent !== 'string' || !isValidSuiAddress(agent)) throw new Error('Use the session key\'s complete Sui address.');
+    if (o.owner != null && (typeof o.owner !== 'string' || !isValidSuiAddress(o.owner))) throw new Error('owner must be a complete Sui address.');
+    const me = normalizeSuiAddress(agent);
+    const until = Date.now() + Math.max(0, o.timeoutMs ?? 600_000);
+    const every = Math.max(1000, o.everyMs ?? 3000);
+    const wait = (ms: number) => new Promise<void>((resolve, reject) => {
+      if (o.signal?.aborted) return reject(o.signal.reason ?? new Error('Stopped.'));
+      const t = setTimeout(() => { o.signal?.removeEventListener('abort', stop); resolve(); }, ms);
+      const stop = () => { clearTimeout(t); reject(o.signal?.reason ?? new Error('Stopped.')); };
+      o.signal?.addEventListener('abort', stop, { once: true });
+    });
+    const ambiguous = () => new Error('More than one wallet approved this key. Nothing was signed in: make a new key and show a new code.');
+    // A wait in which Sui never answered is not "nobody approved": say so instead of returning null.
+    let answered = !!o.owner;
+    for (let first = true; ; first = false) {
+      if (o.signal?.aborted) throw o.signal.reason ?? new Error('Stopped.');
+      let owners: string[] = o.owner ? [normalizeSuiAddress(o.owner)] : [];
+      if (!o.owner) {
+        owners = await openedBy(net.graphqlUrl, sessionsPackage, app, me).then((r) => { answered = true; return r; }, () => []);
+        // Approved before the wait began and already out of the newest events: read every session once.
+        if (!owners.length && first) {
+          const found = await ownerOf(me).catch((e) => { if (/More than one wallet/.test(String(e?.message))) throw ambiguous(); return null; });
+          if (found) owners = [found];
+        }
+      }
+      if (owners.length > 1) throw ambiguous();
+      if (owners.length === 1) {
+        const s = await live(owners[0], me).catch(() => null);
+        if (s) return s;
+      }
+      if (Date.now() + every > until) {
+        if (!answered) throw new Error(`Could not read new sessions from Sui (${net.graphqlUrl}) while waiting. Nothing is known about this key yet: try again.`);
+        return null;
+      }
+      await wait(every);
+    }
+  };
+
   return {
-    config, net, openTx, funding, topUpTx, sessions, ownerOf, spendArgs, call, execute,
+    config, net, openTx, funding, topUpTx, sessions, ownerOf, spendArgs, call, execute, waitForSession,
     session: live,
     async act({ signer, owner, fn, amount, extra, requestId }) {
       if (typeof owner !== 'string' || !isValidSuiAddress(owner)) throw new Error('Pass owner: the wallet that approved this key. Store it at approval (ownerOf finds it once). A key never guesses its owner.');

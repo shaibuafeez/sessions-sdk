@@ -77,6 +77,8 @@ public struct Subscription has drop {}
 
 **C7. Address balance.** Allowances spend the owner's address balance, not coin objects. The approval moves one window's spending (less what the address balance already holds) into the owner's own address balance by default, never more than the lifetime cap, and leaves the rest of their coins alone. If the wallet holds less than that, the client says so before the owner signs, and opens a part-funded session only when the app asks for one. The owner adds more for later windows with a top-up of their own; tell them when a session is about to run dry. For SUI, the approval and the top-up name the coins that pay their gas: left to choose, newer Sui SDKs pay gas partly from the address balance once it holds SUI, and then every SUI coin of the wallet lands in it.
 
+**C8. Sign-in from another device.** When a device asks a person to approve its key by a link or QR code, the approve page names the device as the device's own claim, shows a check code that the device shows too (the SDK's six digits from the key's address), and the limits (C1). The device waits until a session naming its key is open, then shows which wallet approved it (at least its last four characters), so the person can see it is theirs. If two wallets approved the key, the device signs in as neither (C4): it makes a new key and a new code.
+
 ## Objects and events
 
 ```
