@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.3
+
+- **DeepBook Predict version 6.** On December 17, 2026 DeepBook moved Predict on mainnet to version 6 and switched off
+  the old packages, so every Predict bet built by 0.6.2 or earlier now fails. The venue ids move to predict
+  `0x28d67af3…aef6aebb` and predict_orders `0x5fffcc1e…054bcd15`. Nothing else changes: same functions, same session
+  contract, no new approval needed.
+
 ## 0.6.2
 
 Docs only; the code is 0.6.1's.

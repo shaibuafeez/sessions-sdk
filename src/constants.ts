@@ -13,8 +13,8 @@ export const SESSION_REGISTRY = '0x68e5783a5edc4085f664c54cbad3617cd0c00e1f26745
 export const SESSION_APP = `${SESSION_TYPE_PACKAGE}::prediction_agent::PredictionAgent`;
 
 // DeepBook Predict, the venue the sessions trade on. When DeepBook upgrades, the first two change.
-export const VENUE_ORDERS = '0x48e78879ee871c7c94807ee895e83a87c16bb37c8a558ac23584a315a2312dce';
-export const VENUE_PREDICT = '0xb0aaafe0d7ddd754243202fb6337e503be98d8f363f6343a46c59540180be463';
+export const VENUE_ORDERS = '0x5fffcc1e52ebd237e304250783b3ce03a20ffa909002fcc147ad50ec054bcd15';
+export const VENUE_PREDICT = '0x28d67af320c2d0a31463518780be98e65e734e280492054286ef9075aef6aebb';
 export const BTC_MARKET_TYPE = '0x89aea622e7bb3bdd598bde87dde40ee31c9eed4971b9546e23ec83de3c48bbba::expiry_market::ExpiryMarket';
 export const ACCOUNT_REGISTRY = '0x8c52c6f5b2374e33f4a726d9c32337b1aee3a71410d41c18faa91d938d66e4bc';
 export const DESK = '0x87b0a87262aacf58eaff567eed2fb7cb0f9cbc1f5ce33ef79216cd26d13a1b5b';
