@@ -436,11 +436,11 @@ test('a bet cut off after sending is finished from the chain', async () => {
   assert.equal(r.digest, 'B1'); assert.equal(r.record, '42'); assert.equal(r.totalUsd, 2.9994); assert.equal(r.state, 'queued');
   assert.deepEqual((await store.get(k)).receipt, r);
   assert.equal((await store.get(`pending/${session.address}`)).length, 1);
-  // Failed on chain: the record goes (a fresh bet would be priced next).
+  // Failed on chain: marked so (a fresh bet would be priced next).
   await store.put(k, { state: 'pending', digest: 'B2', print, terms, from: '500' });
   onLookup = () => ({ $kind: 'FailedTransaction', FailedTransaction: { effects: { status: { success: false } } } });
   await assert.rejects(session.bet(bet));
-  assert.equal(await store.get(k), undefined);
+  assert.deepEqual(await store.get(k), { state: 'failed', digest: 'B2', print });
 
   // Never reached Sui and its round closed two minutes ago: it can no longer be placed, but a node catching up could
   // have read past the close during the lookup itself. Not closed yet; it says when it will be certain.
@@ -927,4 +927,122 @@ test('gasSponsor pays only for what act() builds', async () => {
 
   assert.throws(() => make({ maxGas: 0n }), /maxGas/); assert.throws(() => make({ maxGas: 5 }), /maxGas/);
   assert.throws(() => make({ functions: [] }), /functions lists/); assert.throws(() => make({ functions: ['charge', 'no good'] }), /functions has/);
+});
+
+// Everything a bet talks to, stood in for: the price page, the gas station and the coin index over HTTP, and a chain
+// that runs a transaction once and says what happened. No Predict market is involved.
+async function venue({ agent }) {
+  const { createServer } = await import('node:http');
+  const { bcs } = await import('@mysten/sui/bcs');
+  const { Transaction, Inputs } = await import('@mysten/sui/transactions');
+  const { fromBase64 } = await import('@mysten/sui/utils');
+  const c = await import('../dist/constants.js');
+  const PLAN = '0x' + '6'.repeat(64), CAP = '0x' + '4'.repeat(64), ALLOWANCE = '0x' + '5'.repeat(64), GAS = '0x' + '7'.repeat(64);
+  const v = { ran: new Map(), fails: () => false, answer: null, sims: 0 };
+  const Queued = bcs.struct('BetQueued', { plan: bcs.Address, owner: bcs.Address, wrapper: bcs.Address, market: bcs.Address, record: bcs.u64(), total_debit: bcs.u64(), budget: bcs.u64(), order_fee: bcs.u64(), application_fee: bcs.u64(), min_quantity: bcs.u64() });
+  const run = async (bytes) => {
+    const digest = await Transaction.from(bytes).getDigest();
+    if (!v.ran.has(digest)) v.ran.set(digest, v.fails()
+      ? { $kind: 'FailedTransaction', FailedTransaction: { digest, effects: { status: { success: false } } } }
+      : { $kind: 'Transaction', Transaction: { digest, effects: { status: { success: true } }, events: [{ eventType: `${c.SESSION_TYPE_PACKAGE}::prediction_agent::BetQueued`, bcs: Queued.serialize({ plan: PLAN, owner: B, wrapper: A, market: A, record: BigInt(v.ran.size + 1), total_debit: 2_999_400n, budget: 2_940_000n, order_fee: 30_000n, application_fee: 0n, min_quantity: 0n }).toBytes() }] } });
+    return digest;
+  };
+  v.bets = () => [...v.ran.values()].filter((r) => r.$kind === 'Transaction').length;
+  const server = createServer(async (req, res) => {
+    let body = ''; for await (const x of req) body += x;
+    const send = (status, j) => { res.statusCode = status; res.end(JSON.stringify(j)); };
+    if (req.url.startsWith('/api/prediction-agent/quote')) return send(200, quote());
+    if (req.url === '/status') return send(200, { address: C, network: 'mainnet' });
+    // One coin, whose version moves with every transaction, as a real gas coin's does.
+    if (req.url === '/graphql') return send(200, { data: { address: { objects: { nodes: [{ address: GAS, version: v.ran.size + 1, digest: '11111111111111111111111111111111', contents: { json: { balance: '9000000000' } } }] } } } });
+    if (req.url === '/sponsor?dryRun=true') return send(200, { dryRun: true });
+    const bytes = fromBase64(JSON.parse(body).txBytes);
+    if (v.answer) { const [status, j] = await v.answer(() => run(bytes)); return send(status, j); }
+    return send(200, { digest: await run(bytes) });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  v.close = () => server.close();
+  const look = (digest) => { if (!v.ran.has(digest)) throw Object.assign(new Error('Transaction not found'), { reason: 'notFound' }); return v.ran.get(digest); };
+  const client = {
+    core: { resolveTransactionPlugin: () => async (data, _o, next) => {
+      data.gasData.price ??= '1000';
+      data.inputs.forEach((x, i) => { if (x.UnresolvedObject) data.inputs[i] = Inputs.SharedObjectRef({ objectId: x.UnresolvedObject.objectId, initialSharedVersion: 1, mutable: true }); });
+      await next();
+    } },
+    simulateTransaction: async ({ transaction }) => {
+      if (!(transaction instanceof Uint8Array)) return { commandResults: [{ returnValues: [{ bcs: bcs.vector(bcs.Address).serialize([PLAN]).toBytes() }] }] };
+      v.sims++;
+      return { Transaction: { status: { success: true } } };
+    },
+    getObject: async ({ objectId }) => ({ object: objectId === PLAN
+      ? { json: { wrapper: A, allowance_name: 'n', policy: { owner: B, agent, max_bet: '5000000', max_week: '50000000', spent: '0', week: '0', starts_ms: String(Date.now() - 1000), expires_ms: String(Date.now() + 1e9), paused: false, bets: '0', total_spent: '0' } } }
+      // The market's expiry is the quote's close, which moves with the clock.
+      : { type: c.BTC_MARKET_TYPE, json: { propbook_underlying_id: 1, get expiry() { return v.closes; } } } }),
+    getObjects: async ({ objectIds }) => ({ objects: objectIds.map((id) => ({ objectId: id, json: { settings: { name: 'n', funder: B, spender: agent, app: { name: c.SESSION_APP }, lifetime_cap: '1000', expiration_timestamp_ms: null } } })) }),
+    listOwnedObjects: async () => ({ objects: [{ objectId: CAP, json: { allowance: ALLOWANCE } }], hasNextPage: false }),
+    getBalance: async () => ({ balance: { addressBalance: '50000000', coinBalance: '0', balance: '50000000' } }),
+    getTransaction: async ({ digest }) => look(digest),
+    waitForTransaction: async ({ digest }) => look(digest),
+    ledgerService: ledger({ tx: () => { throw notFound({ epoch: 10n, ms: Date.now(), lowest: 0n }); } }),
+  };
+  const url = `http://127.0.0.1:${server.address().port}`;
+  // Reads each quote as it goes by, so the market agrees with it.
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (u, o) => { const r = await realFetch(u, o); if (String(u).includes('/prediction-agent/quote')) v.closes = Date.parse((await r.clone().json()).closesAt); return r; };
+  const close = v.close; v.close = () => { globalThis.fetch = realFetch; close(); };
+  v.options = (o = {}) => ({ site: url, gasUrl: url, graphqlUrl: `${url}/graphql`, client, ...o });
+  v.client = client;
+  return v;
+}
+test('a bet that failed on chain, retried twice at once: one bet, even when one node answers late', async () => {
+  const { session } = Session.create();
+  const v = await venue({ agent: session.address });
+  try {
+    const store = memoryStore(), id = 'late-reply-1', bet = { side: 'up', usd: 3, requestId: id };
+    const quick = new Session(session.signer, v.options({ store })).setOwner(B);
+    v.fails = () => true;
+    await assert.rejects(quick.bet(bet), /did not confirm/);
+    v.fails = () => false;
+    // The second process asks a node that takes its time to say "failed".
+    let asked, reply;
+    const isAsked = new Promise((r) => { asked = r; }), mayReply = new Promise((r) => { reply = r; });
+    let first = true;
+    const lagging = { ...v.client, getTransaction: async (o) => { const r = await v.client.getTransaction(o); if (first) { first = false; asked(); await mayReply; } return r; } };
+    const slow = new Session(session.signer, v.options({ store, client: lagging })).setOwner(B).bet(bet);
+    await isAsked;
+    const a = await quick.bet(bet);
+    reply();
+    const b = await slow;
+    assert.equal(v.bets(), 1);
+    assert.equal(b.digest, a.digest);
+    assert.equal((await quick.bet(bet)).digest, a.digest);
+    assert.equal(v.bets(), 1);
+  } finally { v.close(); }
+});
+
+test('a bet the gas station refused, then found on chain, is not placed again', async () => {
+  const { session: { signer, address } } = Session.create();
+  const v = await venue({ agent: address });
+  try {
+    const session = new Session(signer, v.options({ store: memoryStore() })).setOwner(B);
+    // Refused for real: nothing ran, and the same id places the bet when the station is back.
+    v.answer = async () => [429, { error: 'slow down' }];
+    await assert.rejects(session.bet({ side: 'up', usd: 3, requestId: 'refused-0001' }), /refused this before it ran/);
+    v.answer = null;
+    assert.equal((await session.bet({ side: 'up', usd: 3, requestId: 'refused-0001' })).state, 'queued');
+    assert.equal(v.bets(), 1);
+    // No answer at all, though the bet ran: the retry finds it.
+    v.answer = async (run) => { await run(); return [502, {}]; };
+    await assert.rejects(session.bet({ side: 'up', usd: 3, requestId: 'lost-reply-1' }), /did not say whether/);
+    v.answer = null;
+    assert.equal((await session.bet({ side: 'up', usd: 3, requestId: 'lost-reply-1' })).state, 'queued');
+    assert.equal(v.bets(), 2);
+    // It says refused, but the transaction it was handed ran.
+    v.answer = async (run) => { await run(); return [409, { error: 'conflict' }]; };
+    await assert.rejects(session.bet({ side: 'up', usd: 3, requestId: 'refused-0002' }), /refused this before it ran/);
+    v.answer = null;
+    const r = await session.bet({ side: 'up', usd: 3, requestId: 'refused-0002' });
+    assert.equal(v.bets(), 3);
+    assert.equal((await session.bet({ side: 'up', usd: 3, requestId: 'refused-0002' })).digest, r.digest);
+  } finally { v.close(); }
 });

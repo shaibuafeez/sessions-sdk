@@ -17,7 +17,8 @@
   finished as usual after you move to version 3. `@mysten/sui` 3 needs Node 22 or newer.
 - **Fixed: two processes retrying a request that failed on chain could each charge it.** One could clear the record the
   other had just written. A failed attempt now keeps its record and the next one gets its own, so only one can go ahead.
-  Runs with one process per key were not affected. Stop processes on 0.7.0 before you start this version on their store.
+  This covers `act()` and `bet()`. `act()` with one process per key was not affected; `bet()` was, if the same request
+  was retried twice at once. Stop processes on 0.7.0 before you start this version on their store.
 - **Fixed: a key that pays gas from its address balance could not retry a failed request until the next epoch.** The retry
   was the same transaction, so Sui repeated the failure.
 - **No change on chain.** The Move library is the same. Sui's allowance module has not changed between the framework it
