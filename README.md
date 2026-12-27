@@ -170,12 +170,64 @@ await app.act({
 - **The owner.** `act()` always takes it. Anyone can open a session naming any key, so a lookup by key can turn ambiguous later. Store the owner at approval; `ownerOf()` finds it once.
 - **Retries.** Every `act()` takes a `requestId` (an order id, a message id). The signed transaction is recorded before it is sent, and a retry returns the first digest; if the first attempt was cut off, the retry looks it up on chain and, if it is not there, sends the same signed transaction again (Sui runs it once). Signed requests expire after the next epoch, so a retry days later gets a final answer instead of a late charge. That answer comes from one node's own reply (Sui stamps it with the node's epoch and history), a full epoch after the expiry. The id covers the function, the amount and your extra arguments, so `extra` must build the same arguments every time (no clock or random values). Each request id signs its own transaction, so two orders for the same amount are two charges. **An `act()` that throws "No answer from Sui" has not failed:** it was signed and recorded, and it may still run, on a retry with the same id or just before that key's next request. Never tell a customer it failed, or charge again under a new id; retry with the same id to get its result. Pass a durable store in a bot: `defineApp(config, { store: fileStore('./.sessions') })`, with `fileStore` from `@yosuku/sessions/node`.
 - **One charge at a time per key.** A key pays gas with its own coin, and two transactions naming the same coin at once can both stall until the epoch ends. So `act()` runs one key's requests one after another in a process (call it in parallel; they queue), and before a new one it finishes any earlier request of that key that was cut off. Run each key in one process. A key whose SUI is in its address balance names no coin, so several processes can share it.
-- **Gas.** The session key pays its own gas, so send it a little SUI. It holds none of the owner's money.
+- **Gas.** The session key pays its own gas, so send it a little SUI, or [let your app pay](#let-your-app-pay-the-gas) and the keys hold none. Either way it holds none of the owner's money.
 - **Amounts are bigints** in the coin's smallest unit (`5_000_000n`); a plain number is refused with a message saying so.
 - **Networks.** `network: 'testnet'` or `'localnet'` picks that network's public endpoints; pass `grpcUrl`, `graphqlUrl` or `client` to use your own.
 - **Address balance.** Allowances spend a wallet's address balance, not its coin objects. `openTx` puts one window's worth there (`perWindow`, less what is already in it), in the same signature: a year of $10 a month needs $10 to start, not $120. `fund: 'lifetime'` or an amount asks for more, and `topUpTx()` adds more later. For SUI it names the coins that pay its gas, takes the amount from them and leaves 0.1 SUI for gas, so only that amount moves. A wallet that holds all its SUI in its address balance (no coin objects) has nothing to move: `openTx` needs nothing more when that balance covers the window, and `topUpTx` says "The wallet has none of this coin to put in". If the wallet holds less, `openTx` refuses; pass `ifShort: 'fund-part'` to open it with what is there.
 
   One thing outside this SDK: once a wallet has SUI in its address balance, a transaction that newer Sui SDKs build without naming its gas coins pays gas partly from that balance and moves every SUI coin of the wallet into it (seen with `@mysten/sui` 2.39). The SUI is still the owner's, and an allowance can only spend what its limits allow, but it is no longer in coins. Transactions from this SDK name their gas coins.
+
+## Let your app pay the gas
+
+With a thousand users, a thousand session keys would each need SUI. Pass a `sponsor` and one key of yours pays for all of them.
+
+```ts
+import { defineApp, gasSponsor } from '@yosuku/sessions';
+
+const sponsor = gasSponsor(config, {
+  signer: gasKey,                          // a key of yours, on your server
+  functions: ['charge'],                   // the only actions it pays for
+  maxGas: 10_000_000n,                     // at most 0.01 SUI each
+  allow: ({ sender }) => underDailyLimit(sender),   // your own limit per key
+});
+const app = defineApp(config, { store, sponsor });
+// app.act() is the same as before.
+```
+
+The gas comes from the gas key's **address balance**, so many keys can act at once without waiting for each other. SUI held in coins does not count. Put some there from any wallet:
+
+```ts
+const [coin] = tx.splitCoins(tx.gas, [1_000_000_000n]);
+tx.moveCall({ target: '0x2::coin::send_funds', typeArguments: ['0x2::sui::SUI'], arguments: [coin, tx.pure.address(gasKey.toSuiAddress())] });
+```
+
+**When the session key is in a browser or on a device,** the gas key stays on your server. The device sends it the transaction and gets a signature back:
+
+```ts
+// On your server, in a route that knows who is calling.
+const user = await signedInUser(request);
+const sponsor = gasSponsor(config, {
+  signer: gasKey, functions: ['charge'], maxGas: 10_000_000n,
+  allow: ({ sender }) => sender === user.sessionKey && underDailyLimit(user),
+});
+const bytes = fromBase64((await request.json()).bytes);
+return Response.json({ signature: await sponsor.sign({ bytes }) });   // throws, with the reason, to refuse
+
+// On the device.
+const app = defineApp(config, { store, sponsor: {
+  address: GAS_ADDRESS,
+  sign: async ({ bytes, signal }) => {
+    const r = await fetch('/api/gas', { method: 'POST', body: JSON.stringify({ bytes: toBase64(bytes) }), signal });
+    if (!r.ok) throw new Error(`the gas server said ${r.status}`);
+    return (await r.json()).signature;
+  },
+} });
+```
+
+- **A retry still never charges twice.** The sponsor signs first and the session key signs last. If the sponsor refuses, is down or takes more than 30 seconds, the key has signed nothing, so try again with the same `requestId`. Once both have signed, both signatures are recorded before anything is sent, and a retry sends exactly those, even if your gas server is gone.
+- **What it refuses.** `gasSponsor` reads the transaction itself. It must be one of your listed functions, spending one allowance, with gas inside `maxGas`, valid now and at most until the next epoch ends, and passing Sui's simulation. It never lets the gas key be the sender, or its SUI be spent on anything but gas.
+- **What it cannot know** is who is asking. Session keys are public, so anyone who reaches your route can name one, and anyone can open a session of your app. In `allow`, check that `sender` is the caller's own key and limit how often it may ask: each action can cost you up to `maxGas`, even one that fails. Keep only working money on the gas key.
+- `extra` must not take SUI from `tx.gas`: that is the sponsor's. `execute()` and what the owner signs are not sponsored.
 
 ## Sign in from another device
 
@@ -244,7 +296,7 @@ Any other agent: tell it to read `https://github.com/shaibuafeez/sessions-sdk/bl
 ## What is proven, and what is not
 
 - **Move:** 21 tests (`move/example`): each limit, the wrong key, the wrong allowance, the wrong coin, pause, the version floor, and that the money ends with the payee and none with the session key.
-- **End to end on a local Sui network** (`npm run test:local`): publish, approve (moving exactly what the session can spend), charge, a retried request that charges once, every limit refused by the chain, pause, resume, lower the cap, revoke, with exact balances. Also, from an outside review: three charges for the same amount at once (three charges), a cut-off charge then another (both, once each), three different charges at once from one key, a key paying gas from its address balance, a SUI top-up when the address balance already holds SUI (only the amount asked moves), and a charge with 17 sessions on one wallet (7 calls, then 3).
+- **End to end on a local Sui network** (`npm run test:local`): publish, approve (moving exactly what the session can spend), charge, a retried request that charges once, every limit refused by the chain, pause, resume, lower the cap, revoke, with exact balances. Also, from an outside review: three charges for the same amount at once (three charges), a cut-off charge then another (both, once each), three different charges at once from one key, a key paying gas from its address balance, a SUI top-up when the address balance already holds SUI (only the amount asked moves), and a charge with 17 sessions on one wallet (7 calls, then 3). And with the app paying the gas: four keys with no SUI making eight charges at once, a sponsored charge cut off and finished with the gas server down, a sponsored charge that failed on chain and was retried under the same id, a gas key with no SUI, and a gas server over HTTP.
 - **The starter:** an app made by `init` passes its own Move tests unchanged.
 - **On Sui mainnet:** the library is published at `0x7f25fcf3e7bcb1fb3fcf535f52bb96f978e8caea5e9a741079c673c755b2c27e` (registry `0x0d80a707c5b0cc12f68d879c0248192f8071347b4ff75fadc05c9c5242a0e2bd`), and its current version 2 at `0xa0bbbc406301f2a9d0dcd924cd5bd131da6c74be8b3a9be43cf1de76c9eec26d`. The client knows these ids and calls the current version.
 - **One real session on mainnet** (December 17, 2026): a test app made by `init`, approved in Slush, topped up, charged 0.01 SUI by its key (the payee got exactly that), then revoked; the key was refused afterwards. Slush signed the gas coins the SDK named, and no coins were swept into the address balance.
@@ -311,7 +363,7 @@ Nothing is stuck. The money never left the owner's wallet, and they can revoke w
 <details>
 <summary><b>Which coins work, and who pays gas?</b></summary>
 <br>
-Any coin type: a session spends exactly one, set when the owner approves. The session key pays its own gas, so send it a little SUI. For a SUI session, the approval takes what the session can spend from the coins that pay its gas and leaves 0.1 SUI for gas.
+Any coin type: a session spends exactly one, set when the owner approves. The session key pays its own gas, so send it a little SUI, or let your app pay for all its keys with a <a href="#let-your-app-pay-the-gas">sponsor</a>. For a SUI session, the approval takes what the session can spend from the coins that pay its gas and leaves 0.1 SUI for gas.
 </details>
 
 <details>

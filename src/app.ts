@@ -10,6 +10,7 @@ import { fromBase64, isValidSuiAddress, normalizeSuiAddress, toBase64 } from '@m
 import { allowanceWithdrawal, coinsToAddressBalance, listAllowances, proposeForApp, revokeAllowance, sameType } from './allowance.js';
 import { WEEK_MS } from './constants.js';
 import { absent, catchingUp, endpoints, epochStart, flat, tip, unknownHistory, type EndpointOptions, type Endpoints, type Network } from './chain.js';
+import { checkSponsor, paysFromBalance, sponsorSignature, type Sponsor } from './sponsor.js';
 import { memoryStore, type Store } from './store.js';
 
 /** Where the yosuku_sessions library is published. Filled in per network as it ships; until then pass `sessions`.
@@ -142,6 +143,10 @@ export interface AppOptions extends EndpointOptions {
   /** Where `act` records request ids. Default forgets on exit: pass a durable one in a bot (`fileStore` from
    *  `@yosuku/sessions/node`, or your database). */
   store?: Store;
+  /** Pays the gas for every `act()`, from its own SUI, so session keys hold none (see `gasSponsor`). Without it each
+   *  key pays its own. `execute()` and the owner's transactions are never sponsored. With one, `extra` must not spend
+   *  SUI from `tx.gas`: that is the sponsor's. */
+  sponsor?: Sponsor;
 }
 
 const text = new TextEncoder();
@@ -186,7 +191,7 @@ export function why(error: any): string {
   const raw = String(error?.message ?? (typeof error === 'string' ? error : JSON.stringify(error)) ?? 'unknown').replace(/^Transaction resolution failed: /, '');
   const a = error?.MoveAbort;
   if (!a && /not the spender/.test(raw)) return `the signer is not this allowance's spender (${raw.replace(/^.*?(Transaction sender is not the spender)/, '$1').slice(0, 120)})`;
-  if (!a && /Insufficient address balance/.test(raw)) return `the address balance holds less than this needs (${(/requires (\d+) but only (\d+)/.exec(raw) ?? []).slice(1).join(' needed, ') || 'short'}${/requires \d+ but only \d+/.test(raw) ? ' there' : ''}). The owner tops it up with topUpTx; a key paying gas from its own address balance needs SUI there`;
+  if (!a && /Insufficient address balance/.test(raw)) return `the address balance holds less than this needs (${(/requires (\d+) but only (\d+)/.exec(raw) ?? []).slice(1).join(' needed, ') || 'short'}${/requires \d+ but only \d+/.test(raw) ? ' there' : ''}). The owner tops it up with topUpTx; whoever pays gas from an address balance (the key, or the app's sponsor) needs SUI there`;
   if (!a) return raw.slice(0, 300);
   // The words, then the chain's own code, so code that matched 0.5.0's raw "abort code: 3," still matches.
   const mod = a.location?.module, fun = a.location?.functionName, code = String(a.abortCode ?? ''), name = a.cleverError?.constantName;
@@ -257,6 +262,7 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
   if (!fnName.test(config.openFunction ?? 'open')) throw new Error('openFunction must be a Move function name.');
   const net = endpoints(options, network);
   const store = options.store ?? memoryStore();
+  const sponsor = options.sponsor && checkSponsor(options.sponsor);
   const sessionsPackage = normalizeSuiAddress(sessionsAt.package);
   // Calls run the newest version, so its version checks apply; types are named by the first version, as Sui keeps them.
   const lib = (name: string) => `${normalizeSuiAddress(sessionsAt.publishedAt ?? sessionsAt.package)}::session::${name}`;
@@ -466,10 +472,10 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
     if (r.$kind === 'FailedTransaction' || r.Transaction?.effects?.status.success === false) return 'failed';
     throw new Error(`Sui found this request (${digest}) but not its result. Nothing was sent; try again.`);
   };
-  /** Send signed bytes and record the result. Sending the same bytes twice runs them once: Sui keys a transaction
-   *  by its digest. */
-  const send = async (bytes: Uint8Array, signature: string, rec?: Rec): Promise<string> => {
-    const res = await net.client.executeTransaction({ transaction: bytes, signatures: [signature], include: { effects: true } }).catch(async (e) => {
+  /** Send signed bytes and record the result. `signatures` is the key's, then the sponsor's when one pays. Sending the
+   *  same bytes twice runs them once: Sui keys a transaction by its digest. */
+  const send = async (bytes: Uint8Array, signatures: string[], rec?: Rec): Promise<string> => {
+    const res = await net.client.executeTransaction({ transaction: bytes, signatures, include: { effects: true } }).catch(async (e) => {
       // Signed and possibly delivered: whether it ran is unknown, so it must never be reported as failed.
       const why = String((e as Error)?.message ?? e).slice(0, 200), digest = await Transaction.from(bytes).getDigest();
       throw new Error(rec
@@ -516,7 +522,7 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
       throw expired(p);
     }
     if (typeof p.bytes === 'string' && typeof p.signature === 'string') {
-      try { return await send(fromBase64(p.bytes), p.signature, rec); }
+      try { return await send(fromBase64(p.bytes), typeof p.sponsorSignature === 'string' ? [p.signature, p.sponsorSignature] : [p.signature], rec); }
       catch (e) {
         const m = String((e as Error)?.message ?? e);
         if (/failed on chain/.test(m)) return null;
@@ -541,6 +547,14 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
       tx.pure.vector('u8', n);
       tx.setExpiration({ ValidDuring: { minEpoch: String(t.epoch), maxEpoch: String(expires), minTimestamp: null, maxTimestamp: null, chain: t.chain, nonce: new DataView(n.buffer).getUint32(0) } });
     }
+    // Only act() is sponsored. An empty gas payment means the sponsor's address balance: no coin is named, so no two
+    // keys can lock one, and there is nothing to hand out between them.
+    const payer = rec && sponsor;
+    if (payer) {
+      if (normalizeSuiAddress(payer.address) === normalizeSuiAddress(signer.toSuiAddress())) throw new Error('The sponsor must be a different address from the session key. Nothing was signed.');
+      tx.setGasOwner(payer.address);
+      tx.setGasPayment([]);
+    }
     let bytes: Uint8Array;
     try { bytes = await tx.build({ client: net.client }); }
     catch (e: any) {
@@ -553,12 +567,26 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
     catch (e: any) { throw new Unsigned(`Could not simulate the transaction; nothing was signed: ${String(e?.message ?? e).slice(0, 300)}`); }
     const done = sim.Transaction ?? sim.FailedTransaction;
     if (!done.status.success) throw refusedBy(done.status.error);
+    // The sponsor signs first. The key's signature, last, is what makes the transaction able to run, so nothing before
+    // it needs a record.
+    let paid: string | undefined;
+    if (payer) {
+      await paysFromBalance(net.client, payer.address, bytes);
+      try { paid = await sponsorSignature(payer, bytes); }
+      catch (e) {
+        // Another process may have signed and recorded this same attempt meanwhile. Then its answer is the answer.
+        const other = await store.get(rec.key);
+        const d = other === undefined ? null : await settle(other, rec);
+        if (d !== null) return d;
+        throw e;
+      }
+    }
     const { signature } = await signer.signTransaction(bytes);
     // Write the signed transaction down before sending, so a timeout, a crash or a second process can never send a
     // different one for the same request, and a retry can finish this one.
     if (rec) {
       const digest = await Transaction.from(bytes).getDigest();
-      if (!await store.create(rec.key, { state: 'pending', digest, print: rec.print, bytes: toBase64(bytes), signature, expires: String(expires), from: String(from), agent: signer.toSuiAddress() })) {
+      if (!await store.create(rec.key, { state: 'pending', digest, print: rec.print, bytes: toBase64(bytes), signature, ...(paid ? { sponsorSignature: paid } : {}), expires: String(expires), from: String(from), agent: signer.toSuiAddress() })) {
         const d = await settle(await store.get(rec.key), rec);
         if (d === null) throw new Error('An earlier attempt of this request failed on chain; nothing was spent. Try again.');
         return d;
@@ -566,7 +594,7 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
       const q = queueKey(signer.toSuiAddress());
       await store.put(q, [...((await store.get<string[]>(q)) ?? []).filter((k) => k !== rec.key), rec.key]);
     }
-    return send(bytes, signature, rec);
+    return send(bytes, paid ? [signature, paid] : [signature], rec);
   };
   /** Could a recorded request still run, and does it name a coin of the key's that no other transaction has used
    *  since? Then a new request built now would name the same coin, and Sui could lock it until the epoch ends. */

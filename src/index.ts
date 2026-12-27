@@ -5,3 +5,4 @@ export { proposeForApp, allowanceWithdrawal, coinsToAddressBalance, revokeAllowa
 export { endpoints, type Endpoints, type EndpointOptions, type Network } from './chain.js';
 export { memoryStore, type Store } from './store.js';
 export { signInRequest, readSignIn, pairingCode, slushLink, qrCode, type SignInRequest } from './link.js';
+export { gasSponsor, type GasSponsorOptions, type Sponsor, type SponsorAsk } from './sponsor.js';

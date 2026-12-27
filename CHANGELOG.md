@@ -2,6 +2,16 @@
 
 ## 0.8.0
 
+- **Your app can pay the gas.** Until now every session key had to hold its own SUI. Pass a `sponsor` to `defineApp` and
+  one key of yours pays for every `act()`; the session keys hold no SUI at all.
+  - `gasSponsor(config, { signer, functions, maxGas, allow })` is the paying side. It reads each transaction and signs only
+    what `act()` builds for your app, up to `maxGas`, and never spends its own SUI on anything but gas. `allow` is your own
+    limit per key.
+  - The gas key can stay on your server while the session key is in a browser: `sponsor` is any `{ address, sign }`.
+  - One request id still never charges twice. The sponsor signs first and the session key last, so a sponsor that refuses
+    or goes quiet leaves nothing behind, and both signatures are recorded before sending, so a retry does not need it.
+  - Gas comes from the sponsor's address balance, not from its coins, so keys never wait for each other.
+  - Without a `sponsor` nothing changes, and requests recorded by 0.7.0 are finished as before.
 - **Works with `@mysten/sui` 3.** 0.7.0 asked for version 2 only, so npm refused to install it next to version 3. Now
   either works: 3.x, or 2.37 and newer. Nothing changes in your code, and requests recorded by 0.7.0 on version 2 are
   finished as usual after you move to version 3. `@mysten/sui` 3 needs Node 22 or newer.

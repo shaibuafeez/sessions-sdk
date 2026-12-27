@@ -767,3 +767,164 @@ test('two processes retrying one failed request charge it once', async () => {
   assert.equal(await slow, quick);
   assert.equal(paid(), before + 1);
 });
+
+test('the app pays the gas: the sponsor signs first, both signatures are recorded, a retry asks for nothing', async () => {
+  const { defineApp, gasSponsor, newSessionKey } = await import('../dist/index.js');
+  const { Transaction } = await import('@mysten/sui/transactions');
+  const { toBase64 } = await import('@mysten/sui/utils');
+  const { verifyTransactionSignature } = await import('@mysten/sui/verify');
+  const { key } = newSessionKey(), { key: gas } = newSessionKey(), { key: other } = newSessionKey();
+  const { chain, config } = await chainWithSession({ agent: key.toSuiAddress() });
+  const store = memoryStore(), records = [];
+  const watched = { ...store, create: async (k, v) => { records.push(v); return store.create(k, v); } };
+  const real = gasSponsor(config, { signer: gas, functions: ['charge'], maxGas: 5_000_000n, client: chain.client });
+  let sign = real.sign, keySigned = 0;
+  const signer = Object.assign(Object.create(key), { toSuiAddress: () => key.toSuiAddress(), signTransaction: (b) => { keySigned++; return key.signTransaction(b); } });
+  const app = defineApp(config, { client: chain.client, store: watched, sponsor: { address: real.address, sign: (o) => sign(o) } });
+  const pay = (requestId, o = {}) => app.act({ signer, owner: B, fn: 'charge', amount: 5n, requestId, ...o });
+
+  // The whole way through.
+  await pay('paid-0001');
+  const { transaction, signatures } = chain.sent[0];
+  const d = Transaction.from(transaction).getData();
+  assert.equal(d.gasData.owner, gas.toSuiAddress());
+  assert.deepEqual(d.gasData.payment, []);
+  assert.equal(signatures.length, 2);
+  await verifyTransactionSignature(transaction, signatures[0], { offline: true, address: key.toSuiAddress() });
+  await verifyTransactionSignature(transaction, signatures[1], { offline: true, address: gas.toSuiAddress() });
+  assert.equal(records[0].sponsorSignature, signatures[1]);
+
+  // Every way the sponsor can fail: the key signs nothing, nothing is recorded or sent, and the id still works after.
+  const before = [keySigned, records.length, chain.sent.length];
+  const fails = async (f, why) => { sign = f; await assert.rejects(pay('paid-0002'), why); assert.deepEqual([keySigned, records.length, chain.sent.length], before); };
+  await fails(() => { throw new Error('over the daily limit'); }, /The sponsor did not sign for the gas: over the daily limit\. The session key signed nothing/);
+  await fails(async () => undefined, /returned no signature/);
+  await fails(async () => 'nonsense', /its signature is not 0x/);
+  await fails(async ({ bytes }) => (await other.signTransaction(bytes)).signature, /its signature is not 0x/);
+  await fails(async ({ bytes }) => (await gas.signPersonalMessage(bytes)).signature, /its signature is not 0x/);
+  // It cannot swap the transaction either: it gets a copy.
+  await fails(async ({ bytes }) => { bytes.fill(0); return (await gas.signTransaction(bytes)).signature; }, /its signature is not 0x/);
+  chain.gas = 4_999_999n;
+  await fails(real.sign, /has 4999999 MIST in its address balance and this needs 5000000/);
+  chain.gas = 10n ** 9n;
+  sign = real.sign;
+  await pay('paid-0002');
+
+  // Signed and recorded, then the send fails and the sponsor disappears. The retry sends the same bytes and signatures.
+  chain.onSend = () => { throw new Error('socket hang up'); };
+  await assert.rejects(pay('paid-0003'), /No answer from Sui/);
+  chain.onSend = null;
+  sign = () => { throw new Error('gone'); };
+  const n = chain.sent.length;
+  await pay('paid-0003');
+  assert.equal(chain.sent.length, n + 1);
+  assert.equal(toBase64(chain.sent[n].transaction), toBase64(chain.sent[n - 1].transaction));
+  assert.deepEqual(chain.sent[n].signatures, chain.sent[n - 1].signatures);
+  assert.equal(chain.sent[n].signatures.length, 2);
+
+  // Another process signs and records the same request while the sponsor refuses this one: its answer, not "nothing ran".
+  const second = await import('../dist/app.js?paying');
+  let theirs;
+  sign = async () => { theirs = await second.defineApp(config, { client: chain.client, store: watched, sponsor: real }).act({ signer: key, owner: B, fn: 'charge', amount: 5n, requestId: 'paid-0005' }); throw new Error('over the limit'); };
+  assert.equal(await pay('paid-0005'), theirs);
+
+  // Failed on chain, then retried in the same epoch: with no gas coin to tell them apart, still a new transaction.
+  sign = real.sign;
+  chain.fails = () => true;
+  await assert.rejects(pay('paid-0006'), /failed on chain/);
+  chain.fails = () => false;
+  await pay('paid-0006');
+
+  // The key cannot be its own sponsor, and a bad sponsor is refused at the start.
+  const self = defineApp(config, { client: chain.client, sponsor: { address: key.toSuiAddress(), sign: real.sign } });
+  await assert.rejects(self.act({ signer, owner: B, fn: 'charge', amount: 5n, requestId: 'paid-0004' }), /must be a different address/);
+  assert.throws(() => defineApp(config, { sponsor: { address: 'nope', sign: real.sign } }), /sponsor needs an address/);
+  assert.throws(() => defineApp(config, { sponsor: { address: real.address } }), /sign function/);
+
+  // Without a sponsor nothing changes: one signature, the key's own coin, and the record 0.7.0 wrote.
+  const plain = defineApp(config, { client: chain.client, store: watched });
+  await plain.act({ signer, owner: B, fn: 'charge', amount: 5n, requestId: 'own-gas-0001' });
+  const last = chain.sent.at(-1);
+  assert.equal(last.signatures.length, 1);
+  assert.equal(Transaction.from(last.transaction).getData().gasData.payment.length, 1);
+  assert.deepEqual(Object.keys(records.at(-1)), ['state', 'digest', 'print', 'bytes', 'signature', 'expires', 'from', 'agent']);
+});
+
+test('a sponsor that never answers is given up on after 30 seconds', async (t) => {
+  const { sponsorSignature } = await import('../dist/sponsor.js');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let aborted = false;
+  const waiting = sponsorSignature({ address: A, sign: ({ signal }) => { signal.addEventListener('abort', () => { aborted = true; }); return new Promise(() => {}); } }, new Uint8Array([1]));
+  t.mock.timers.tick(30_000);
+  await assert.rejects(waiting, /no answer in 30 seconds.*nothing was spent/);
+  assert.ok(aborted);
+});
+
+test('gasSponsor pays only for what act() builds', async () => {
+  const { gasSponsor, newSessionKey } = await import('../dist/index.js');
+  const { Transaction, Inputs } = await import('@mysten/sui/transactions');
+  const { key } = newSessionKey(), { key: gas } = newSessionKey();
+  const { chain, config, P, ALLOWANCE, SESSION } = await chainWithSession({ agent: key.toSuiAddress() });
+  const SUI = '0x2::sui::SUI', G = gas.toSuiAddress();
+  let signed = 0;
+  const signer = { toSuiAddress: () => G, signTransaction: (b) => { signed++; return gas.signTransaction(b); } };
+  const asks = [];
+  let allow = true;
+  const make = (o = {}) => gasSponsor(config, { signer, functions: ['charge', `${C}::price::read`], maxGas: 5_000_000n, client: chain.client, allow: (a) => { asks.push(a); return allow; }, ...o });
+  const shared = (tx, id) => tx.object(Inputs.SharedObjectRef({ objectId: id, initialSharedVersion: 1, mutable: true }));
+  const draw = (tx, over = {}) => tx.withdrawal({ from: 'allowance', allowance: ALLOWANCE, funder: B, amount: 5n, type: SUI, ...over });
+  const charge = (tx, { fn = 'charge', pkg = P, w, more = [], types = [SUI] } = {}) => tx.moveCall({ target: `${pkg}::subscription::${fn}`, typeArguments: types, arguments: [shared(tx, SESSION), shared(tx, ALLOWANCE), w ?? draw(tx), ...more, tx.object(Inputs.SharedObjectRef({ objectId: '0x6', initialSharedVersion: 1, mutable: false }))] });
+  const bytes = async (build = charge, { sender = key.toSuiAddress(), owner = G, payment = [], budget = 5_000_000n, min = 10, max = 11, chainId = chain.CHAIN, expiration } = {}) => {
+    const tx = new Transaction();
+    tx.setSender(sender); tx.setGasOwner(owner); tx.setGasPayment(payment); tx.setGasBudget(budget); tx.setGasPrice(1000);
+    tx.setExpiration(expiration ?? { ValidDuring: { minEpoch: String(min), maxEpoch: String(max), minTimestamp: null, maxTimestamp: null, chain: chainId, nonce: 7 } });
+    build(tx);
+    return tx.build();
+  };
+
+  const good = await bytes();
+  assert.equal(await make().sign({ bytes: good }), (await gas.signTransaction(good)).signature);
+  assert.deepEqual(asks[0], { sender: key.toSuiAddress(), owner: B, fn: 'charge', amount: 5n, gasBudget: 5_000_000n, digest: await Transaction.from(good).getDigest() });
+  // A Node Buffer that changes while it is being checked: what was checked is what gets signed.
+  const buffer = Buffer.from(good), reused = make({ allow: () => { buffer.fill(0); return true; } });
+  assert.equal(await reused.sign({ bytes: buffer }), (await gas.signTransaction(good)).signature);
+  // A helper call it was told about, as `extra` may add.
+  await make().sign({ bytes: await bytes((tx) => charge(tx, { more: [tx.moveCall({ target: `${C}::price::read` })] })) });
+
+  signed = 0;
+  const refuse = async (b, why, o) => { await assert.rejects(make(o).sign({ bytes: await b }), why); assert.equal(signed, 0); };
+  // The sponsor as the sender: its one signature would be enough to run anything it has.
+  await refuse(bytes(charge, { sender: G }), /sender must be a session key/);
+  await refuse(bytes(charge, { owner: A }), /another gas owner/);
+  await refuse(bytes(charge, { payment: [{ objectId: A, version: '1', digest: '11111111111111111111111111111111' }] }), /not from a coin/);
+  await refuse(bytes(charge, { budget: 5_000_001n }), /may cost 5000001 MIST of gas, and the most allowed is 5000000/);
+  // Its money, by each road a transaction has to it.
+  await refuse(bytes((tx) => charge(tx, { more: [tx.gas] })), /gas coin/);
+  await refuse(bytes((tx) => { charge(tx); tx.transferObjects([tx.gas], A); }), /gas coin/);
+  await refuse(bytes((tx) => charge(tx, { w: tx.withdrawal({ from: 'sponsor', amount: 5n, type: SUI }) })), /must spend one allowance/);
+  await refuse(bytes((tx) => charge(tx, { more: [tx.withdrawal({ from: 'sponsor', amount: 5n, type: SUI })] })), /must spend one allowance/);
+  await refuse(bytes((tx) => charge(tx, { w: draw(tx, { funder: G }) })), /sponsor's own allowance/);
+  // Anything that is not the app's one action.
+  await refuse(bytes((tx) => charge(tx, { fn: 'open' })), /not one of the functions paid for/);
+  await refuse(bytes((tx) => charge(tx, { pkg: C })), /not one of the functions paid for/);
+  await refuse(bytes((tx) => { charge(tx); charge(tx); }), /more than one action/);
+  await refuse(bytes((tx) => charge(tx, { types: ['0x3::x::X'] })), /another coin/);
+  await refuse(bytes((tx) => { charge(tx); tx.moveCall({ target: `${C}::other::thing` }); }), /not one of the functions paid for/);
+  await refuse(bytes((tx) => { charge(tx); tx.splitCoins(tx.objectRef({ objectId: A, version: '1', digest: '11111111111111111111111111111111' }), [1n]); }), /SplitCoins is not something/);
+  await refuse(bytes((tx) => tx.moveCall({ target: `${C}::price::read` })), /calls none of the functions/);
+  // Only now, only here. One valid from a later epoch could be saved up.
+  await refuse(bytes(charge, { min: 11, max: 12 }), /valid from epoch 11 to 12, and it is epoch 10/);
+  await refuse(bytes(charge, { min: 8, max: 9 }), /valid from epoch 8 to 9/);
+  await refuse(bytes(charge, { chainId: '69WiPg3DAQiwdxfncX6wYQ2siKwAe6L9BZthQea3JNMD' }), /another network/);
+  await refuse(bytes(charge, { expiration: { None: true } }), /no epoch limits/);
+  await refuse(bytes(charge, { expiration: { Epoch: '11' } }), /no epoch limits/);
+  await refuse(Promise.resolve(new Uint8Array([1, 2, 3])), /not a transaction's bytes/);
+  await refuse(Promise.resolve('AAAA'), /pass the transaction's bytes/);
+  // Would fail on chain, which still costs gas; no money for it; and the app's own no, which must be a plain true to pass.
+  chain.sim = { message: 'boom' }; await refuse(Promise.resolve(good), /Sui would refuse it: boom/); chain.sim = null;
+  chain.gas = 1n; await refuse(Promise.resolve(good), /has 1 MIST/); chain.gas = 10n ** 9n;
+  for (allow of [false, undefined, 'yes']) await refuse(Promise.resolve(good), /own limit said no/);
+
+  assert.throws(() => make({ maxGas: 0n }), /maxGas/); assert.throws(() => make({ maxGas: 5 }), /maxGas/);
+  assert.throws(() => make({ functions: [] }), /functions lists/); assert.throws(() => make({ functions: ['charge', 'no good'] }), /functions has/);
+});

@@ -6,13 +6,14 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Ed25519Keypair } from '@mysten/sui/keypairs/ed25519';
 import { Transaction } from '@mysten/sui/transactions';
 import { createHash } from 'node:crypto';
-import { normalizeSuiAddress, toBase64 } from '@mysten/sui/utils';
-import { defineApp, memoryStore, newSessionKey, signInRequest, readSignIn, qrCode } from '../dist/index.js';
+import { fromBase64, normalizeSuiAddress, toBase64 } from '@mysten/sui/utils';
+import { defineApp, gasSponsor, memoryStore, newSessionKey, signInRequest, readSignIn, qrCode } from '../dist/index.js';
 import { fingerprint, openedBy } from '../dist/app.js';
 
 const RPC = process.env.LOCAL_RPC ?? 'http://127.0.0.1:9000', FAUCET = process.env.LOCAL_FAUCET ?? 'http://127.0.0.1:9123';
@@ -179,15 +180,17 @@ const wallet = async () => {
 };
 const payer = await wallet();
 /** A new shop and a key with exactly one 2 SUI coin, as a bot's key usually has, and a session of up to 1 SUI a
- *  charge and 10 SUI a week. `keyFunds: 'address'` puts the key's SUI in its address balance instead. */
+ *  charge and 10 SUI a week. `keyFunds: 'address'` puts the key's SUI in its address balance instead; 'none' gives it none. */
 async function shopWithKey(a = app, { keyFunds = 'coin', who = owner, perWindow = 10n * ONE, days = 7, fund = 10n * ONE } = {}) {
   const { key } = newSessionKey();
   const payee = new Ed25519Keypair().toSuiAddress();
-  const tx = new Transaction(); tx.setSender(payer.toSuiAddress());
-  const [c] = tx.splitCoins(tx.gas, [2n * ONE]);
-  if (keyFunds === 'address') tx.moveCall({ target: '0x2::coin::send_funds', typeArguments: [SUI], arguments: [c, tx.pure.address(key.toSuiAddress())] });
-  else tx.transferObjects([c], key.toSuiAddress());
-  await send(tx, payer);
+  if (keyFunds !== 'none') {
+    const tx = new Transaction(); tx.setSender(payer.toSuiAddress());
+    const [c] = tx.splitCoins(tx.gas, [2n * ONE]);
+    if (keyFunds === 'address') tx.moveCall({ target: '0x2::coin::send_funds', typeArguments: [SUI], arguments: [c, tx.pure.address(key.toSuiAddress())] });
+    else tx.transferObjects([c], key.toSuiAddress());
+    await send(tx, payer);
+  }
   await send(await a.openTx({ owner: who.toSuiAddress(), agent: key.toSuiAddress(), maxSpend: ONE, perWindow, days, fund, ifShort: 'fund-part', extra: (t) => [t.pure.address(payee)] }), who);
   const pay = (amount, requestId) => a.act({ signer: key, owner: who.toSuiAddress(), fn: 'charge', amount, requestId });
   return { key, payee, pay };
@@ -275,6 +278,102 @@ async function shopWithKey(a = app, { keyFunds = 'coin', who = owner, perWindow 
   await broke.pay(ONE, 'drain-000001');
   await assert.rejects(broke.pay(ONE / 10n, 'drain-000002'), /Refused by the chain's own simulation; nothing was signed: (over|the address balance holds less)/);
   step('a refusal says what the chain said, in words');
+}
+{
+  // The app pays the gas (0.8.0). The keys hold no SUI at all; the sponsor pays from its address balance.
+  const config = { package: pkg, module: 'subscription', coinType: SUI, network: 'localnet', sessions: { package: pkg, registry } };
+  const gasKey = new Ed25519Keypair(), G = gasKey.toSuiAddress();
+  const gasLeft = async () => BigInt((await client.getBalance({ owner: G, coinType: SUI })).balance.addressBalance);
+  const asked = [];
+  const real = gasSponsor(config, { signer: gasKey, functions: ['charge'], maxGas: ONE / 100n, client, allow: (ask) => { asked.push(ask); return true; } });
+  let mode = 'on';
+  const sponsor = { address: real.address, sign: async (o) => { if (mode === 'off') throw new Error('503 from the gas server'); const signature = await real.sign(o); if (mode === 'pause') { mode = 'on'; await send(app.manageTx(await app.session(owner.toSuiAddress(), Transaction.from(o.bytes).getData().sender), 'pause'), owner); } return signature; } };
+  let drop = false;
+  const flaky = new Proxy(client, { get(t, k) { const v = Reflect.get(t, k, t); if (typeof v !== 'function') return v; return (...args) => { if (k === 'executeTransaction' && drop) { drop = false; return Promise.reject(new Error('socket hang up')); } return v.apply(t, args); }; } });
+  const paidApp = defineApp(config, { client: flaky, store: memoryStore(), sponsor });
+  const open = (o = {}) => shopWithKey(paidApp, { keyFunds: 'none', ...o });
+
+  const poor = await open();
+  await assert.rejects(poor.pay(ONE / 10n, 'gas-000001'), /nothing was signed/);
+  // SUI in coins does not count: a simulation passes with it, and then Sui refuses the signed transaction.
+  const coins = new Transaction(); coins.setSender(payer.toSuiAddress());
+  coins.transferObjects([coins.splitCoins(coins.gas, [ONE])[0]], G);
+  await send(coins, payer);
+  assert.equal(await gasLeft(), 0n);
+  await assert.rejects(poor.pay(ONE / 10n, 'gas-000001'), /has 0 MIST in its address balance and this needs \d+\. .*Nothing was signed/);
+  const fundGas = new Transaction(); fundGas.setSender(payer.toSuiAddress());
+  fundGas.moveCall({ target: '0x2::coin::send_funds', typeArguments: [SUI], arguments: [fundGas.splitCoins(fundGas.gas, [ONE])[0], fundGas.pure.address(G)] });
+  await send(fundGas, payer);
+  assert.equal(await gasLeft(), ONE);
+  await poor.pay(ONE / 10n, 'gas-000001');
+  assert.equal(await balance(poor.payee), ONE / 10n);
+  step('a sponsor with no SUI: refused before anything is signed; once it has some, the same request goes through');
+
+  const shops = [];
+  for (let i = 0; i < 4; i++) shops.push(await open());
+  const before = await gasLeft();
+  const ds = await Promise.all(shops.flatMap((s, i) => [s.pay(ONE / 10n, `many-${i}-0001`), s.pay(ONE / 10n, `many-${i}-0002`)]));
+  assert.equal(new Set(ds).size, 8);
+  for (const s of shops) { assert.equal(await balance(s.payee), 2n * ONE / 10n); assert.equal(await balance(s.key.toSuiAddress()), 0n); }
+  const cost = before - await gasLeft();
+  assert.ok(cost > 0n && cost < ONE / 100n, `8 charges cost ${cost}`);
+  assert.ok(ds.every((d) => asked.some((a) => a.digest === d && a.fn === 'charge' && a.amount === ONE / 10n && a.owner === normalizeSuiAddress(owner.toSuiAddress()))));
+  step(`four keys with no SUI made eight charges at once; the app paid ${cost} MIST of gas for all of them`);
+
+  // Cut off after both signed, and then the gas server goes down: the retry needs nothing more from it.
+  const cutShop = await open();
+  drop = true;
+  await assert.rejects(cutShop.pay(ONE / 10n, 'paid-cut-0001'), /No answer from Sui/);
+  mode = 'off';
+  const asks = asked.length;
+  const done = await cutShop.pay(ONE / 10n, 'paid-cut-0001');
+  assert.equal(await cutShop.pay(ONE / 10n, 'paid-cut-0001'), done);
+  assert.equal(asked.length, asks);
+  assert.equal(await balance(cutShop.payee), ONE / 10n);
+  // A new request while it is down: nothing is signed or recorded, and the same id works when it is back.
+  await assert.rejects(cutShop.pay(ONE / 10n, 'paid-down-0001'), /The sponsor did not sign for the gas: 503 from the gas server.*nothing was spent/);
+  mode = 'on';
+  await cutShop.pay(ONE / 10n, 'paid-down-0001');
+  assert.equal(await balance(cutShop.payee), 2n * ONE / 10n);
+  step('a sponsored charge cut off before Sui is finished by the retry, once, with the gas server down');
+
+  // Paused between the last check and the send: it fails on chain. Resumed, the same id pays at once, once, though the
+  // two transactions differ in nothing but the attempt.
+  const caught = await open();
+  const cs = await paidApp.session(owner.toSuiAddress(), caught.key.toSuiAddress());
+  mode = 'pause';
+  await assert.rejects(caught.pay(ONE / 10n, 'caught-0001'), /failed on chain/);
+  await send(app.manageTx(cs, 'resume'), owner);
+  const paidOnce = await caught.pay(ONE / 10n, 'caught-0001');
+  assert.equal(await caught.pay(ONE / 10n, 'caught-0001'), paidOnce);
+  assert.equal(await balance(caught.payee), ONE / 10n);
+  step('a sponsored charge that failed on chain is retried under the same id and charges once');
+
+  // The key in a browser, the gas key on a server: only the bytes go out and only a signature comes back.
+  const server = createServer(async (req, res) => {
+    let body = ''; for await (const c of req) body += c;
+    try { res.end(JSON.stringify({ signature: await real.sign({ bytes: fromBase64(JSON.parse(body).bytes) }) })); }
+    catch (e) { res.statusCode = 403; res.end(JSON.stringify({ error: e.message })); }
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const web = defineApp(config, { client, store: memoryStore(), sponsor: { address: G, sign: async ({ bytes, signal }) => {
+    const r = await fetch(`http://127.0.0.1:${server.address().port}/api/gas`, { method: 'POST', body: JSON.stringify({ bytes: toBase64(bytes) }), signal });
+    if (!r.ok) throw new Error(`the gas server said ${r.status}`);
+    return (await r.json()).signature;
+  } } });
+  const webShop = await shopWithKey(web, { keyFunds: 'none' });
+  await webShop.pay(ONE / 10n, 'web-000001');
+  assert.equal(await balance(webShop.payee), ONE / 10n);
+  server.close();
+  step('a key in one place and the gas key behind an HTTP server: charged, and the key held no SUI');
+
+  // What Sui would refuse is not paid for, and a paused session costs the sponsor nothing.
+  const s1 = await paidApp.session(owner.toSuiAddress(), cutShop.key.toSuiAddress());
+  await send(app.manageTx(s1, 'pause'), owner);
+  const left = await gasLeft();
+  await assert.rejects(cutShop.pay(ONE / 10n, 'paid-paused-01'), /no live session/);
+  assert.equal(await gasLeft(), left);
+  step('a paused session costs the sponsor nothing');
 }
 {
   // Sign in from another device (0.7.0). The device makes its own key and shows a QR code; the person's phone opens the
