@@ -12,13 +12,13 @@ Don't open a public issue. Report it privately: see [SECURITY.md](SECURITY.md).
 git clone https://github.com/shaibuafeez/sessions-sdk && cd sessions-sdk
 npm ci
 npm test                                   # build + offline unit tests
-cd move/example && sui move test           # Move tests (Sui 1.82.3, the version the library is published with)
+cd move/example && sui move test           # Move tests (Sui 1.82 or newer; CI uses 1.86.1)
 ```
 
 The whole flow on a local Sui network (publish, approve, charge, every limit, revoke):
 
 ```bash
-sui start --with-faucet --force-regenesis  # in another terminal
+sui start --with-faucet --force-regenesis --with-graphql  # in another terminal (needs Postgres)
 npm run test:local
 ```
 

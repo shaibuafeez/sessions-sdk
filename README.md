@@ -129,6 +129,8 @@ That is the whole integration: an app type, `open`, and your action. The full fi
 npm install @yosuku/sessions @mysten/sui
 ```
 
+It works with `@mysten/sui` 3 (Node 22 or newer) and 2.37 or newer (Node 20 or newer).
+
 ```ts
 import { defineApp, newSessionKey } from '@yosuku/sessions';
 
@@ -284,7 +286,7 @@ npm run test:local   # a whole session on a local Sui network (see below)
 npm run test:live    # the Predict app against mainnet, by simulation and dry run only
 ```
 
-`test:local` needs a local network running in another terminal: `sui start --with-faucet --force-regenesis` (Sui 1.82 or newer; `SUI_BIN=/path/to/sui` picks one).
+`test:local` needs a local network running in another terminal: `sui start --with-faucet --force-regenesis --with-graphql` (Sui 1.82 or newer, and Postgres for `--with-graphql`; `SUI_BIN=/path/to/sui` picks a CLI).
 
 ## Questions
 

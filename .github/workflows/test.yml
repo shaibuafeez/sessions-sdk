@@ -9,7 +9,12 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        node: [20, 22]
+        include:
+          - node: 22
+          - node: 24
+          # The oldest @mysten/sui it supports (version 3 needs Node 22).
+          - node: 20
+            sui: 2.37.0
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -17,12 +22,14 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
+      - if: matrix.sui
+        run: npm install --no-save @mysten/sui@${{ matrix.sui }}
       - run: npm test
 
   move:
     runs-on: ubuntu-latest
     env:
-      SUI_VERSION: mainnet-v1.82.3
+      SUI_VERSION: mainnet-v1.86.1
     steps:
       - uses: actions/checkout@v4
       - name: Install Sui

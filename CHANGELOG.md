@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.0
+
+- **Works with `@mysten/sui` 3.** 0.7.0 asked for version 2 only, so npm refused to install it next to version 3. Now
+  either works: 3.x, or 2.37 and newer. Nothing changes in your code, and requests recorded by 0.7.0 on version 2 are
+  finished as usual after you move to version 3. `@mysten/sui` 3 needs Node 22 or newer.
+- **No change on chain.** The Move library is the same. Sui's allowance module has not changed between the framework it
+  was built with and the current mainnet release (1.86.1).
+- The local end-to-end test gives the Sui CLI its own config, so it no longer depends on which network yours points at.
+
 ## 0.7.0
 
 - **Sign in from another device, by QR code.** A device (a bot, a robot, a terminal, a browser on someone else's

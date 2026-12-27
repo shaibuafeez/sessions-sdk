@@ -310,6 +310,22 @@ test('act needs the owner and a request id; a recorded request id never acts twi
   assert.equal(sent.length, sentBefore);
 });
 
+test('a request recorded with @mysten/sui 2 is still the same request with 3', async () => {
+  // Made by 0.7.0 with @mysten/sui 2.39.1. If one changes, a retry of a recorded request is refused as a different action.
+  const { fingerprint } = await import('../dist/app.js');
+  const D = '11111111111111111111111111111111';
+  const made = [
+    [undefined, '662434bc6d42c6d85acea7e6e129c22e89d76c0cc31b88c47e649d9e34a20a72'],
+    [(tx) => [tx.pure.address(A)], '5da4fd3e666f1bda49bc94e079be50427814b303a1e3f7d28ce544958407bea1'],
+    [(tx) => [tx.object(A), tx.pure.u64(9n)], '5852af4319b1be7a0b71df70d5e8254ade9fea6cb76a4c2f89a859fc1320405e'],
+    [(tx) => [tx.pure.string('plan'), tx.pure.vector('u8', [1, 2, 3]), tx.pure.option('u64', 5n), tx.pure.option('u64', null), tx.pure.bool(true), tx.object.clock(), tx.object.random()], 'a86852d107d22c3055c967d04e62e88d23ac22cf1e00ede7509b509b4bc3c44b'],
+    [(tx) => [tx.sharedObjectRef({ objectId: A, initialSharedVersion: 3, mutable: true }), tx.objectRef({ objectId: C, version: '7', digest: D })], '413462d2f581f173182403a4de10ddb66642057105e748c0560c18f71f416f71'],
+    [(tx) => [tx.moveCall({ target: `${C}::price::read`, typeArguments: ['0x2::sui::SUI'], arguments: [tx.object(A)] })], '3d72913ffd3118dc156580e6ef1f1b569f9f413b7e9a05415a6991f51bf915b4'],
+    [(tx) => [tx.withdrawal({ amount: 5n, type: '0x2::sui::SUI' })], '1208e1acb5536c4febda833dca71a4b570e276d6b7950d93a80336cd6529d40b'],
+  ];
+  for (const [extra, print] of made) assert.equal(await fingerprint('charge', 5n, extra), print);
+});
+
 test('openTx checks its numbers and moves only what the session can spend', async () => {
   const { defineApp } = await import('../dist/index.js');
   const P = '0x' + '1'.repeat(64), R = '0x' + '2'.repeat(64);

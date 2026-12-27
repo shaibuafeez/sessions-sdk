@@ -16,7 +16,7 @@ Source, spec and a working example: https://github.com/shaibuafeez/sessions-sdk.
 ## 0. Before you start
 
 1. Run `sui --version`. You need **1.82 or newer**: allowances do not exist before it, and every test fails with `UNEXPECTED_VERIFIER_ERROR` (code 2017) in `sui::funds_accumulator`. Publishing to mainnet needs a CLI that knows mainnet's current protocol (see step 5). If it is older, ask the user to update (`brew upgrade sui`, or `suiup`).
-2. Run `node --version`. You need Node 20 or newer.
+2. Run `node --version`. You need Node 22 or newer (Node 20 works with `@mysten/sui` 2.x).
 3. Settle two things with the user before writing any Move. Ask if they did not say:
    - **The one action** the session key may take (charge a subscription, buy a coin, place an order, deposit into a vault).
    - **Where the money ends up.** It must be one of: the owner's own address; a destination the owner fixes when they approve; or a position only the owner can withdraw. The session key must never choose a recipient. If the user wants that, explain that it lets a leaked key drain the allowance to itself, and stop.
@@ -182,7 +182,7 @@ const live = await app.session(owner, key.toSuiAddress());   // or null
 const pause = live && app.manageTx(live, 'pause');          // 'resume' | 'revoke' | { maxSpend: 5_000_000n }; anything else throws
 ```
 
-**The approval in a web page.** Use `@mysten/dapp-kit` 1.1.x: it fits `@mysten/sui` 2.x, which this SDK uses (`@mysten/dapp-kit-core` 2.x and `@mysten/slush-wallet` 2.x need `@mysten/sui` 3). dApp Kit 1.x makes a JSON-RPC client by default, and public nodes no longer serve JSON-RPC, so hand it a gRPC client, and execute through gRPC (its default execute calls `executeTransactionBlock`, which the gRPC client does not have). This ran on mainnet with Slush:
+**The approval in a web page.** Use `@mysten/dapp-kit` 1.1.x: it needs `@mysten/sui` 2.x, so install `@mysten/sui@2` in that app (this SDK works with 2.37 or newer and with 3). On `@mysten/sui` 3 use `@mysten/dapp-kit-react` instead; the snippet below is for 1.1.x. dApp Kit 1.x makes a JSON-RPC client by default, and public nodes no longer serve JSON-RPC, so hand it a gRPC client, and execute through gRPC (its default execute calls `executeTransactionBlock`, which the gRPC client does not have). This ran on mainnet with Slush:
 
 ```jsx
 import { SuiGrpcClient } from '@mysten/sui/grpc';

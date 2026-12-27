@@ -1,10 +1,13 @@
 // The whole thing for real, on a throwaway local network: publish the library and the example protocol, then
 // approve, charge, hit every limit, pause, resume, revoke. Play SUI only.
 //
-//   sui start --with-faucet --force-regenesis      (in another terminal, sui 1.82.3 or newer)
+//   sui start --with-faucet --force-regenesis --with-graphql   (in another terminal, sui 1.82.3 or newer, and Postgres)
 //   npm run test:local
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Ed25519Keypair } from '@mysten/sui/keypairs/ed25519';
 import { Transaction } from '@mysten/sui/transactions';
 import { createHash } from 'node:crypto';
@@ -32,7 +35,12 @@ const balance = async (a) => BigInt((await client.getBalance({ owner: a, coinTyp
 await new Promise((r) => setTimeout(r, 2500));
 
 // 1. Publish the library and the example protocol as one package.
-const built = JSON.parse(execFileSync(SUI_BIN, ['move', 'build', '--dump-bytecode-as-base64', '--with-unpublished-dependencies', '--path', new URL('../move/example', import.meta.url).pathname], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }));
+//    The CLI reads the framework from its active network, so it gets its own config that names this one, whatever yours says.
+const cli = mkdtempSync(join(tmpdir(), 'ys-cli-'));
+writeFileSync(join(cli, 'sui.keystore'), '[]');
+writeFileSync(join(cli, 'client.yaml'), `keystore:\n  File: ${join(cli, 'sui.keystore')}\nenvs:\n  - alias: local\n    rpc: "${RPC}"\nactive_env: local\nactive_address: ~\n`);
+const built = JSON.parse(execFileSync(SUI_BIN, ['move', '--client.config', join(cli, 'client.yaml'), 'build', '-e', 'testnet', '--dump-bytecode-as-base64', '--with-unpublished-dependencies', '--path', new URL('../move/example', import.meta.url).pathname], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }));
+rmSync(cli, { recursive: true, force: true });
 const ptx = new Transaction(); ptx.setSender(publisher.toSuiAddress());
 const cap = ptx.publish({ modules: built.modules, dependencies: built.dependencies });
 ptx.transferObjects([cap], publisher.toSuiAddress());
