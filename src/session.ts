@@ -172,7 +172,11 @@ export class Session {
     if (!/^[a-zA-Z0-9_-]{8,80}$/.test(requestId ?? '')) throw new Error('Pass a requestId of 8 to 80 letters, digits, _ or -, and reuse it on a retry.');
     const cap = micro(usd);
     const owner = await this.need();
-    const key = `bet/${await sha(`${owner}:${this.address}:${requestId}`)}`;
+    // Each attempt has a record of its own: the first under `first`, and after one that failed, `<first>/1`, `<first>/2`
+    // (as in app.ts). A record is never deleted, so a slow process that still believes an old failure cannot clear the
+    // way for a second bet.
+    const first = `bet/${await sha(`${owner}:${this.address}:${requestId}`)}`;
+    let key = first;
     const print = await sha(JSON.stringify([side, cap.toString(), round]));
     // What the receipt needs from the quote, kept with the pending record so a retry can finish it.
     type Terms = Pick<Quote, 'side' | 'marketId' | 'queueId' | 'strikeUsd' | 'closesAt' | 'payoutIfWinUsdc' | 'minPayoutIfWinUsdc'> & { sessionId: string };
@@ -186,28 +190,32 @@ export class Session {
         say: `Queued for at most ${money(BigInt(r.total_debit))}, fees included. ${payoutWords(t)} This is not a fill or a win yet; the venue fills it or refunds it.`,
       };
       await this.store.put(key, { state: 'confirmed', print, receipt });
+      if (key !== first) await this.store.put(first, { state: 'confirmed', print, receipt });
       const pending = (await this.store.get<Pending[]>(`pending/${this.address}`)) ?? [];
       await this.store.put(`pending/${this.address}`, [...pending, { plan: t.sessionId, queue: t.queueId, record: String(r.record), closesAtMs: Date.parse(t.closesAt) }].slice(-200)).catch(() => {});
       return receipt;
     };
+    const failed = async (digest: string) => { await this.store.put(key, { state: 'failed', digest, print }); return null; };
     const hhmm = (iso: string) => new Date(iso).toISOString().slice(11, 16);
     const closed = (p: { digest: string; terms: Terms }) => new Error(`This bet (${p.digest}) never reached Sui, and its round closed at ${hhmm(p.terms.closesAt)} UTC, so it can no longer be placed. Nothing was spent by it. To bet now, use a new requestId.`);
     /** A request already recorded. Confirmed: its receipt. Cut off: look its digest up on chain. Landed: finish the
-     *  receipt. Failed: forget it (null; nothing was spent, so a fresh bet may go). Not there and its round still
-     *  open: refuse for now. Not there a day after the round closed: it can never be placed; the id is closed with
-     *  that answer, so a late retry never bets on a later round. */
+     *  receipt. Failed, or refused by the gas station and not there: mark it failed (null; nothing was spent, so a
+     *  fresh bet may go). Not there and its round still open: refuse for now. Not there a day after the round closed:
+     *  it can never be placed; the id is closed with that answer, so a late retry never bets on a later round. */
     const settle = async (p: any): Promise<BetReceipt | null> => {
       if (!p) throw new Error('This request is already recorded, but its record could not be read. Check the chain before retrying.');
       if (p.print && p.print !== print) throw new Error('This requestId belongs to a different bet. No new bet was placed.');
       if (p.receipt) return p.receipt;
       if (p.state === 'closed' && p.terms) throw closed(p);
+      if (p.state === 'failed') return null;
       if (typeof p.digest === 'string' && p.terms) {
         let r: Awaited<ReturnType<typeof this.net.client.getTransaction<{ effects: true; events: true }>>> | null = null;
         try { r = await this.net.client.getTransaction({ digest: p.digest, include: { effects: true, events: true } }); }
         catch (e: any) { if (!(e?.reason === 'notFound' || /not ?found/i.test(String(e?.message ?? e)))) throw new Error(`Could not ask Sui about this request (${p.digest}). Nothing was sent; try again.`); }
         if (r?.$kind === 'Transaction' && r.Transaction.effects?.status.success === true) return finish(p.digest, r.Transaction.events, p.terms);
-        if (r?.$kind === 'FailedTransaction' || r?.Transaction?.effects?.status.success === false) { await this.store.delete(key); return null; }
+        if (r?.$kind === 'FailedTransaction' || r?.Transaction?.effects?.status.success === false) return failed(p.digest);
         if (r) throw new Error(`Sui found this bet (${p.digest}) but not its result. Nothing was sent; try again.`);
+        if (p.state === 'refused') return failed(p.digest);
         // Not found. Judged only by one node that says, in the same reply, "not found" and its own time (chain.ts).
         // A minute past the close the venue takes no more orders for this round; closed for good a day after that.
         const node = await absent(this.net.client, p.digest);
@@ -224,7 +232,15 @@ export class Session {
       }
       throw new Error(`This request is already pending or uncertain${p.digest ? ` (${p.digest})` : ''} and is not on chain yet. Check it on chain; do not send a new request for the same bet.`);
     };
-    if (!dryRun) { const p = await this.store.get<any>(key); if (p) { const r = await settle(p); if (r) return r; } }
+    if (!dryRun) {
+      for (let n = 1; ; n++) {
+        const p = await this.store.get<any>(key);
+        if (!p) break;
+        const r = await settle(p);
+        if (r) return r;
+        key = `${first}/${n}`;
+      }
+    }
 
     const s = await this.status();
     if (!s || s.state !== 'on' || !s.allowance) throw new Error(`This session is ${s?.state ?? 'not approved'}. The person approves or resumes it in their wallet.`);
@@ -285,14 +301,19 @@ export class Session {
     // The checkpoint it is signed at, so a late retry can check that a node still holds that much history.
     const { height: from } = await tip(this.net.client);
     const terms: Terms = { side, marketId: q.marketId, queueId: q.queueId, strikeUsd: q.strikeUsd, closesAt: q.closesAt, payoutIfWinUsdc: q.payoutIfWinUsdc, minPayoutIfWinUsdc: q.minPayoutIfWinUsdc, sessionId: s.id };
-    if (!await this.store.create(key, { state: 'pending', digest: digestBefore, print, terms, from: String(from) })) {
+    const record = { digest: digestBefore, print, terms, from: String(from) };
+    if (!await this.store.create(key, { state: 'pending', ...record })) {
       const r = await settle(await this.store.get(key));
-      if (!r) throw new Error('An earlier attempt of this bet failed on chain; nothing was spent. Try again.');
+      if (!r) throw new Error('An earlier attempt of this bet did not go through; nothing was spent. Try again.');
       return r;
     }
     let digest: string;
     try { digest = await sponsorSubmit(this.net, bytes, this.signer); }
-    catch (e) { if (e instanceof Refused) await this.store.delete(key); throw e; }
+    catch (e) {
+      // The station has the signed bet, so its "no" is checked on chain before another one goes.
+      if (e instanceof Refused) await this.store.put(key, { state: 'refused', ...record });
+      throw e;
+    }
     const res = await this.net.client.waitForTransaction({ digest, timeout: 60_000, include: { effects: true, events: true } });
     if (res.$kind !== 'Transaction' || res.Transaction.effects?.status.success !== true) throw new Error(`The transaction did not confirm (${digest}). Retry with the same requestId: it looks it up on chain first.`);
     return finish(digest, res.Transaction.events, terms);

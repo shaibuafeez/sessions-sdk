@@ -10,6 +10,7 @@ import { fromBase64, isValidSuiAddress, normalizeSuiAddress, toBase64 } from '@m
 import { allowanceWithdrawal, coinsToAddressBalance, listAllowances, proposeForApp, revokeAllowance, sameType } from './allowance.js';
 import { WEEK_MS } from './constants.js';
 import { absent, catchingUp, endpoints, epochStart, flat, tip, unknownHistory, type EndpointOptions, type Endpoints, type Network } from './chain.js';
+import { checkSponsor, paysFromBalance, sponsorSignature, type Sponsor } from './sponsor.js';
 import { memoryStore, type Store } from './store.js';
 
 /** Where the yosuku_sessions library is published. Filled in per network as it ships; until then pass `sessions`.
@@ -142,6 +143,10 @@ export interface AppOptions extends EndpointOptions {
   /** Where `act` records request ids. Default forgets on exit: pass a durable one in a bot (`fileStore` from
    *  `@yosuku/sessions/node`, or your database). */
   store?: Store;
+  /** Pays the gas for every `act()`, from its own SUI, so session keys hold none (see `gasSponsor`). Without it each
+   *  key pays its own. `execute()` and the owner's transactions are never sponsored. With one, `extra` must not spend
+   *  SUI from `tx.gas`: that is the sponsor's. */
+  sponsor?: Sponsor;
 }
 
 const text = new TextEncoder();
@@ -186,7 +191,7 @@ export function why(error: any): string {
   const raw = String(error?.message ?? (typeof error === 'string' ? error : JSON.stringify(error)) ?? 'unknown').replace(/^Transaction resolution failed: /, '');
   const a = error?.MoveAbort;
   if (!a && /not the spender/.test(raw)) return `the signer is not this allowance's spender (${raw.replace(/^.*?(Transaction sender is not the spender)/, '$1').slice(0, 120)})`;
-  if (!a && /Insufficient address balance/.test(raw)) return `the address balance holds less than this needs (${(/requires (\d+) but only (\d+)/.exec(raw) ?? []).slice(1).join(' needed, ') || 'short'}${/requires \d+ but only \d+/.test(raw) ? ' there' : ''}). The owner tops it up with topUpTx; a key paying gas from its own address balance needs SUI there`;
+  if (!a && /Insufficient address balance/.test(raw)) return `the address balance holds less than this needs (${(/requires (\d+) but only (\d+)/.exec(raw) ?? []).slice(1).join(' needed, ') || 'short'}${/requires \d+ but only \d+/.test(raw) ? ' there' : ''}). The owner tops it up with topUpTx; whoever pays gas from an address balance (the key, or the app's sponsor) needs SUI there`;
   if (!a) return raw.slice(0, 300);
   // The words, then the chain's own code, so code that matched 0.5.0's raw "abort code: 3," still matches.
   const mod = a.location?.module, fun = a.location?.functionName, code = String(a.abortCode ?? ''), name = a.cleverError?.constantName;
@@ -257,6 +262,7 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
   if (!fnName.test(config.openFunction ?? 'open')) throw new Error('openFunction must be a Move function name.');
   const net = endpoints(options, network);
   const store = options.store ?? memoryStore();
+  const sponsor = options.sponsor && checkSponsor(options.sponsor);
   const sessionsPackage = normalizeSuiAddress(sessionsAt.package);
   // Calls run the newest version, so its version checks apply; types are named by the first version, as Sui keeps them.
   const lib = (name: string) => `${normalizeSuiAddress(sessionsAt.publishedAt ?? sessionsAt.package)}::session::${name}`;
@@ -448,6 +454,9 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
   const known = new Map<string, AppSession>();
   /** This key's requests that were recorded and sent, so the next one can finish them first (oldest first). */
   const queueKey = (agent: string) => `act-key/${normalizeSuiAddress(agent)}`;
+  /** One attempt at a request. A request keeps every attempt that failed on chain, each under its own key, and the next
+   *  one gets a new key (`<key>/1`, `<key>/2`). So a key only ever holds one transaction, `create` decides between two
+   *  processes which one that is, and nothing late can clear the way for a second charge. */
   type Rec = { key: string; print: string };
   type Outcome = 'done' | 'failed' | 'missing';
   /** What the chain says about a digest. Any other error (the node is down) is thrown: unknown is not missing. */
@@ -463,10 +472,10 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
     if (r.$kind === 'FailedTransaction' || r.Transaction?.effects?.status.success === false) return 'failed';
     throw new Error(`Sui found this request (${digest}) but not its result. Nothing was sent; try again.`);
   };
-  /** Send signed bytes and record the result. Sending the same bytes twice runs them once: Sui keys a transaction
-   *  by its digest. */
-  const send = async (bytes: Uint8Array, signature: string, rec?: Rec): Promise<string> => {
-    const res = await net.client.executeTransaction({ transaction: bytes, signatures: [signature], include: { effects: true } }).catch(async (e) => {
+  /** Send signed bytes and record the result. `signatures` is the key's, then the sponsor's when one pays. Sending the
+   *  same bytes twice runs them once: Sui keys a transaction by its digest. */
+  const send = async (bytes: Uint8Array, signatures: string[], rec?: Rec): Promise<string> => {
+    const res = await net.client.executeTransaction({ transaction: bytes, signatures, include: { effects: true } }).catch(async (e) => {
       // Signed and possibly delivered: whether it ran is unknown, so it must never be reported as failed.
       const why = String((e as Error)?.message ?? e).slice(0, 200), digest = await Transaction.from(bytes).getDigest();
       throw new Error(rec
@@ -475,7 +484,7 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
     });
     if (res.$kind === 'FailedTransaction') {
       // It ran and failed on chain: nothing was spent, so the same request may be tried again.
-      if (rec) await store.delete(rec.key);
+      if (rec) await store.put(rec.key, { state: 'failed', digest: res.FailedTransaction.digest, print: rec.print });
       throw new Error(`The transaction failed on chain (${res.FailedTransaction.digest}); nothing was spent.`);
     }
     if (res.$kind !== 'Transaction' || res.Transaction.effects?.status.success !== true) throw new Error('The transaction did not succeed. Check the chain before retrying.');
@@ -485,7 +494,7 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
   };
   const expired = (p: { digest: string; expires: string }) => new Error(`This request (${p.digest}) never reached Sui, and it was signed to run only until epoch ${p.expires}. It can no longer run, so nothing was spent by it. To do the action now, use a new requestId.`);
   /** A request that is already recorded. Confirmed: its digest. Cut off: look it up on chain; landed is confirmed,
-   *  failed is forgotten (null: nothing was spent, so it may be built again), not there and still valid is sent again
+   *  failed is marked so (null: nothing was spent, so a new attempt may be built), not there and still valid is sent again
    *  as the same signed bytes, and not there a full epoch after its expiry is closed for good with that answer. */
   const settle = async (p: any, rec: Rec): Promise<string | null> => {
     if (!p) throw new Error('This request is already recorded, but its record could not be read. Check the chain before retrying.');
@@ -493,9 +502,10 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
     if (typeof p.digest !== 'string') throw new Error('This request is already pending or uncertain. Check it on chain; do not send it again under a new id.');
     if (p.state === 'confirmed') return p.digest;
     if (p.state === 'expired') throw expired(p);
+    if (p.state === 'failed') return null;
     const seen = await lookup(p.digest);
     if (seen === 'done') { await store.put(rec.key, { state: 'confirmed', digest: p.digest, print: rec.print }); return p.digest; }
-    if (seen === 'failed') { await store.delete(rec.key); return null; }
+    if (seen === 'failed') { await store.put(rec.key, { state: 'failed', digest: p.digest, print: rec.print }); return null; }
     // Not found. Whether it can still run is decided by one node that says, in the same reply, "not found" and how far
     // it had read (see chain.ts). Only then is anything closed or sent again.
     const node = await absent(net.client, p.digest);
@@ -512,7 +522,7 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
       throw expired(p);
     }
     if (typeof p.bytes === 'string' && typeof p.signature === 'string') {
-      try { return await send(fromBase64(p.bytes), p.signature, rec); }
+      try { return await send(fromBase64(p.bytes), typeof p.sponsorSignature === 'string' ? [p.signature, p.sponsorSignature] : [p.signature], rec); }
       catch (e) {
         const m = String((e as Error)?.message ?? e);
         if (/failed on chain/.test(m)) return null;
@@ -530,11 +540,20 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
     if (rec) {
       const t = await tip(net.client); expires = t.epoch + 1n; from = t.height;
       // Two requests must never be the same transaction: Sui runs one transaction once, so two charges for the same
-      // amount built at the same moment would be one charge reported twice. A value made from this request alone is
-      // added as an input, and its first four bytes are the expiry's nonce.
+      // amount built at the same moment would be one charge reported twice. A value made from this attempt alone is
+      // added as an input, and its first four bytes are the expiry's nonce. An attempt after a failed one needs its own
+      // too: gas from an address balance names no coin, so nothing else would differ and Sui would repeat the failure.
       const n = new Uint8Array(await crypto.subtle.digest('SHA-256', text.encode(`request:${rec.key}`)));
       tx.pure.vector('u8', n);
       tx.setExpiration({ ValidDuring: { minEpoch: String(t.epoch), maxEpoch: String(expires), minTimestamp: null, maxTimestamp: null, chain: t.chain, nonce: new DataView(n.buffer).getUint32(0) } });
+    }
+    // Only act() is sponsored. An empty gas payment means the sponsor's address balance: no coin is named, so no two
+    // keys can lock one, and there is nothing to hand out between them.
+    const payer = rec && sponsor;
+    if (payer) {
+      if (normalizeSuiAddress(payer.address) === normalizeSuiAddress(signer.toSuiAddress())) throw new Error('The sponsor must be a different address from the session key. Nothing was signed.');
+      tx.setGasOwner(payer.address);
+      tx.setGasPayment([]);
     }
     let bytes: Uint8Array;
     try { bytes = await tx.build({ client: net.client }); }
@@ -548,12 +567,26 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
     catch (e: any) { throw new Unsigned(`Could not simulate the transaction; nothing was signed: ${String(e?.message ?? e).slice(0, 300)}`); }
     const done = sim.Transaction ?? sim.FailedTransaction;
     if (!done.status.success) throw refusedBy(done.status.error);
+    // The sponsor signs first. The key's signature, last, is what makes the transaction able to run, so nothing before
+    // it needs a record.
+    let paid: string | undefined;
+    if (payer) {
+      await paysFromBalance(net.client, payer.address, bytes);
+      try { paid = await sponsorSignature(payer, bytes); }
+      catch (e) {
+        // Another process may have signed and recorded this same attempt meanwhile. Then its answer is the answer.
+        const other = await store.get(rec.key);
+        const d = other === undefined ? null : await settle(other, rec);
+        if (d !== null) return d;
+        throw e;
+      }
+    }
     const { signature } = await signer.signTransaction(bytes);
     // Write the signed transaction down before sending, so a timeout, a crash or a second process can never send a
     // different one for the same request, and a retry can finish this one.
     if (rec) {
       const digest = await Transaction.from(bytes).getDigest();
-      if (!await store.create(rec.key, { state: 'pending', digest, print: rec.print, bytes: toBase64(bytes), signature, expires: String(expires), from: String(from), agent: signer.toSuiAddress() })) {
+      if (!await store.create(rec.key, { state: 'pending', digest, print: rec.print, bytes: toBase64(bytes), signature, ...(paid ? { sponsorSignature: paid } : {}), expires: String(expires), from: String(from), agent: signer.toSuiAddress() })) {
         const d = await settle(await store.get(rec.key), rec);
         if (d === null) throw new Error('An earlier attempt of this request failed on chain; nothing was spent. Try again.');
         return d;
@@ -561,7 +594,7 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
       const q = queueKey(signer.toSuiAddress());
       await store.put(q, [...((await store.get<string[]>(q)) ?? []).filter((k) => k !== rec.key), rec.key]);
     }
-    return send(bytes, signature, rec);
+    return send(bytes, paid ? [signature, paid] : [signature], rec);
   };
   /** Could a recorded request still run, and does it name a coin of the key's that no other transaction has used
    *  since? Then a new request built now would name the same coin, and Sui could lock it until the epoch ends. */
@@ -648,13 +681,21 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
       if (big('amount', amount) <= 0n) throw new Error('amount must be above 0.');
       const agent = signer.toSuiAddress();
       const me = normalizeSuiAddress(owner);
-      const rec: Rec = { key: `act/${await sha(`${app}:${me}:${agent}:${requestId}`)}`, print: await fingerprint(fn, amount, extra) };
+      const first: Rec = { key: `act/${await sha(`${app}:${me}:${agent}:${requestId}`)}`, print: await fingerprint(fn, amount, extra) };
       // One request at a time per key (see oneAtATime). Parallel calls wait their turn, each built after the last.
       return oneAtATime(agent, async () => {
-        const prior = await store.get(rec.key);
-        if (prior !== undefined) {
+        // The first record says how the request ended, whichever attempt ended it.
+        const ended = async (d: string, rec: Rec) => {
+          if (rec !== first) await store.put(first.key, { state: 'confirmed', digest: d, print: first.print });
+          return d;
+        };
+        let rec = first;
+        for (let n = 1; ; n++) {
+          const prior = await store.get(rec.key);
+          if (prior === undefined) break;
           const d = await settle(prior, rec);
-          if (d !== null) return d;
+          if (d !== null) return ended(d, rec);
+          rec = { key: `${first.key}/${n}`, print: first.print };
         }
         await earlierFirst(agent, rec.key);
         const noLive = () => new Error('This key has no live session with that wallet: it was never approved, or it is paused, expired or revoked.');
@@ -665,7 +706,7 @@ export function defineApp(config: AppConfig, options: AppOptions = {}): App {
         const attempt = async (s: AppSession) => {
           let tx: Transaction;
           try { tx = build(s); } catch (e) { throw new Unsigned((e as Error)?.message ?? String(e)); }
-          return run(tx, signer, rec);
+          return ended(await run(tx, signer, rec), rec);
         };
         let s = known.get(k);
         const remembered = !!s && s.expiresMs > Date.now();
