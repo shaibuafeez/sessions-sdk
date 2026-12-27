@@ -211,11 +211,18 @@ test('act needs the owner and a request id; a recorded request id never acts twi
   assert.equal((await store.get(k)).state, 'confirmed');
   assert.equal(sent.length, 0);
 
-  // Cut off, and it failed on chain: nothing was spent, so the record goes and a fresh action is built.
+  // Cut off, and it failed on chain: nothing was spent, so it is marked failed and a fresh action is built. The next
+  // attempt has a record of its own, and once that one is confirmed the retry finds it.
   await store.put(k, { state: 'pending', digest: 'D3', print });
   onLookup = () => ({ $kind: 'FailedTransaction', FailedTransaction: { effects: { status: { success: false } } } });
   await assert.rejects(app.act(order), /fresh build/);
-  assert.equal(await store.get(k), undefined);
+  assert.deepEqual(await store.get(k), { state: 'failed', digest: 'D3', print });
+  await store.put(`${k}/1`, { state: 'pending', digest: 'D3b', print });
+  onLookup = (d) => { assert.equal(d, 'D3b'); return { $kind: 'Transaction', Transaction: { effects: { status: { success: true } } } }; };
+  assert.equal(await app.act(order), 'D3b');
+  assert.deepEqual(await store.get(k), { state: 'confirmed', digest: 'D3b', print });
+  await assert.rejects(app.act({ ...order, amount: 6n }), /different action/);
+  await store.delete(`${k}/1`);
 
   // Cut off before it reached Sui: the same signed bytes go again, and nothing new is signed.
   const bytes = toBase64(new Uint8Array([7, 7, 7]));
@@ -668,4 +675,95 @@ test('a wait in which Sui never answers says so, instead of "nobody approved"', 
   await assert.rejects(app.waitForSession('0x' + '1f'.repeat(32), { timeoutMs: 1500, everyMs: 1000 }), /Could not read new sessions from Sui/);
   await assert.rejects(app.waitForSession('0x1f'), /complete Sui address/);
   await assert.rejects(app.waitForSession('0x' + '1f'.repeat(32), { owner: 'me' }), /owner must be a complete Sui address/);
+});
+
+// A chain that builds, simulates and runs one app's charges, enough for act() to go all the way.
+async function chainWithSession({ agent, epoch = 10n }) {
+  const { bcs } = await import('@mysten/sui/bcs');
+  const { Transaction, Inputs } = await import('@mysten/sui/transactions');
+  const P = '0x' + '1'.repeat(64), R = '0x' + '2'.repeat(64), CAP = '0x' + '4'.repeat(64), ALLOWANCE = '0x' + '5'.repeat(64), SESSION = '0x' + '6'.repeat(64);
+  const config = { package: P, module: 'subscription', coinType: '0x2::sui::SUI', sessions: { package: P, registry: R } };
+  const app = `${P}::subscription::Subscription`;
+  const chain = { sent: [], sims: 0, gas: 10n ** 9n, sim: null, onSend: null, ran: new Map(), fails: () => false, coinMoves: false, CHAIN: '4btiuiMPvEENsttpZC7CZ53DruC3MAgfznDbASZ7DR6S' };
+  const ok = { status: { success: true, error: null } };
+  chain.client = {
+    // What a node does for tx.build: fill in the gas and the shared objects.
+    core: { resolveTransactionPlugin: () => async (data, _o, next) => {
+      data.gasData.budget ??= '5000000'; data.gasData.price ??= '1000'; data.gasData.payment ??= [{ objectId: A, version: String(chain.coinMoves ? chain.ran.size + 1 : 1), digest: '11111111111111111111111111111111' }];
+      data.inputs.forEach((x, i) => { if (x.UnresolvedObject) data.inputs[i] = Inputs.SharedObjectRef({ objectId: x.UnresolvedObject.objectId, initialSharedVersion: 1, mutable: true }); });
+      await next();
+    } },
+    simulateTransaction: async ({ transaction }) => {
+      if (!(transaction instanceof Uint8Array)) return { commandResults: [{ returnValues: [{ bcs: bcs.vector(bcs.Address).serialize([SESSION]).toBytes() }] }] };
+      chain.sims++;
+      return chain.sim ? { FailedTransaction: { status: { success: false, error: chain.sim } } } : { Transaction: ok };
+    },
+    getObjects: async ({ objectIds }) => ({ objects: objectIds.map((id) => id === SESSION
+      ? { objectId: id, type: `${P}::session::Session<${app}>`, json: { owner: B, agent, max_spend: '100', expires_ms: String(Date.now() + 1e9), paused: false, spends: '0', total_spent: '0', allowance_name: 'n' } }
+      : { objectId: id, json: { settings: { name: 'n', funder: B, spender: agent, app: { name: app }, lifetime_cap: '1000', expiration_timestamp_ms: null } } }) }),
+    listOwnedObjects: async () => ({ objects: [{ objectId: CAP, json: { allowance: ALLOWANCE } }], hasNextPage: false }),
+    getBalance: async () => ({ balance: { addressBalance: String(chain.gas), coinBalance: '0', balance: String(chain.gas) } }),
+    // Runs a transaction once, as Sui does: the same one again gets the first answer.
+    getTransaction: async ({ digest }) => { if (!chain.ran.has(digest)) throw Object.assign(new Error('Transaction not found'), { reason: 'notFound' }); return chain.ran.get(digest); },
+    executeTransaction: async (o) => {
+      chain.sent.push(o);
+      if (chain.onSend) await chain.onSend();
+      const digest = await Transaction.from(o.transaction).getDigest();
+      if (!chain.ran.has(digest)) chain.ran.set(digest, chain.fails() ? { $kind: 'FailedTransaction', FailedTransaction: { digest, effects: { status: { success: false } } } } : { $kind: 'Transaction', Transaction: { digest, effects: ok } });
+      return chain.ran.get(digest);
+    },
+    waitForTransaction: async () => ({}),
+    ledgerService: ledger({ tx: () => { throw notFound({ epoch, ms: Date.now(), lowest: 0n }); }, info: () => ({ epoch, checkpointHeight: 500n, chainId: chain.CHAIN }) }),
+  };
+  return { chain, config, P, ALLOWANCE, SESSION };
+}
+
+test('a request that failed on chain is retried as a new transaction', async () => {
+  const { defineApp, newSessionKey } = await import('../dist/index.js');
+  const { key } = newSessionKey();
+  const { chain, config } = await chainWithSession({ agent: key.toSuiAddress() });
+  const paid = () => [...chain.ran.values()].filter((r) => r.$kind === 'Transaction').length;
+  const charge = (client, store, requestId) => defineApp(config, { client, store }).act({ signer: key, owner: B, fn: 'charge', amount: 5n, requestId });
+
+  // The stand-in chain names the same coin every time, like a key that pays from its address balance names none. Built
+  // from the id alone, the retry would be the same transaction and get the same failure back.
+  const store = memoryStore();
+  chain.fails = () => true;
+  await assert.rejects(charge(chain.client, store, 'again-0001'), /failed on chain/);
+  await assert.rejects(charge(chain.client, store, 'again-0001'), /failed on chain/);
+  chain.fails = () => false;
+  const d = await charge(chain.client, store, 'again-0001');
+  assert.equal(await charge(chain.client, store, 'again-0001'), d);
+  assert.equal(chain.ran.size, 3);
+  assert.equal(paid(), 1);
+});
+
+test('two processes retrying one failed request charge it once', async () => {
+  const { defineApp, newSessionKey } = await import('../dist/index.js');
+  const { key } = newSessionKey();
+  const { chain, config } = await chainWithSession({ agent: key.toSuiAddress() });
+  const paid = () => [...chain.ran.values()].filter((r) => r.$kind === 'Transaction').length;
+  const charge = (client, store, requestId) => defineApp(config, { client, store }).act({ signer: key, owner: B, fn: 'charge', amount: 5n, requestId });
+  chain.coinMoves = true;   // the key pays with its own coin, whose version changes with every transaction
+
+  // Two processes on one store: the first attempt failed and its process died before writing that down. One of the two
+  // reads "failed", then stops for a while just before it writes; the other goes ahead and is paid.
+  chain.fails = () => true;
+  const shared = memoryStore(), id = 'two-procs-1';
+  const dies = { ...shared, put: async (k, v) => { if (v.state === 'failed') throw new Error('killed'); return shared.put(k, v); }, delete: async () => { throw new Error('killed'); } };
+  await assert.rejects(charge(chain.client, dies, id), /killed/);
+  chain.fails = () => false;
+  const before = paid();
+  // oneAtATime queues one key's calls in one process, so the second copy of the module stands for the second process.
+  const other = await import('../dist/app.js?second');
+  let stopped, go;
+  const atWrite = new Promise((r) => { stopped = r; }), resume = new Promise((r) => { go = r; });
+  let held = false;
+  const hold = (f) => async (k, v) => { if (!held && (f === 'delete' || v?.state === 'failed')) { held = true; stopped(); await resume; } return shared[f](k, v); };
+  const slow = other.defineApp(config, { client: chain.client, store: { ...shared, put: hold('put'), delete: hold('delete') } }).act({ signer: key, owner: B, fn: 'charge', amount: 5n, requestId: id });
+  await atWrite;
+  const quick = await charge(chain.client, shared, id);
+  go();
+  assert.equal(await slow, quick);
+  assert.equal(paid(), before + 1);
 });

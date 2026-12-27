@@ -5,6 +5,11 @@
 - **Works with `@mysten/sui` 3.** 0.7.0 asked for version 2 only, so npm refused to install it next to version 3. Now
   either works: 3.x, or 2.37 and newer. Nothing changes in your code, and requests recorded by 0.7.0 on version 2 are
   finished as usual after you move to version 3. `@mysten/sui` 3 needs Node 22 or newer.
+- **Fixed: two processes retrying a request that failed on chain could each charge it.** One could clear the record the
+  other had just written. A failed attempt now keeps its record and the next one gets its own, so only one can go ahead.
+  Runs with one process per key were not affected. Stop processes on 0.7.0 before you start this version on their store.
+- **Fixed: a key that pays gas from its address balance could not retry a failed request until the next epoch.** The retry
+  was the same transaction, so Sui repeated the failure.
 - **No change on chain.** The Move library is the same. Sui's allowance module has not changed between the framework it
   was built with and the current mainnet release (1.86.1).
 - The local end-to-end test gives the Sui CLI its own config, so it no longer depends on which network yours points at.
